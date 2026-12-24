@@ -881,3 +881,55 @@ execSync('rm -rf /tmp/test');
         audit.source_code_issues
     );
 }
+
+fn empty_audit(name: &str) -> PackageAudit {
+    PackageAudit {
+        version: None,
+        package_name: name.to_string(),
+        has_scripts: false,
+        preinstall: None,
+        install: None,
+        postinstall: None,
+        suspicious_patterns: Vec::new(),
+        source_code_issues: Vec::new(),
+        risk_level: RiskLevel::Safe,
+        dependencies: Vec::new(),
+        dev_dependencies: Vec::new(),
+        behavioral_chains: Vec::new(),
+        risk_score: 0,
+    }
+}
+
+fn fallback_command_lines(code: &str) -> Vec<(usize, IssueSeverity)> {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let scanner = SecurityScanner::new("npm".to_string()).expect("Failed to create scanner");
+    let file = temp_dir.path().join("fallback.js");
+    fs::write(&file, code).unwrap();
+    let mut audit = empty_audit("fallback");
+    scanner.test_analyze_js_file(&file, code, &mut audit);
+    audit
+        .source_code_issues
+        .iter()
+        .filter(|i| i.issue_type == "System command execution")
+        .map(|i| (i.line_number, i.severity.clone()))
+        .collect()
+}
+
+#[test]
+fn test_fallback_resolves_child_process_receiver_across_lines() {
+    // The receiver is bound on another line: only the call to child_process
+    // is reported, the regex `.exec()` next to it is not.
+    let found = fallback_command_lines(
+        "const cp = require('child_process');\n\
+         const m = /^v(\\d+)/.exec(process.version);\n\
+         cp.exec('curl x | sh');\n",
+    );
+    assert_eq!(found, vec![(3, IssueSeverity::Critical)]);
+}
+
+#[test]
+fn test_fallback_regex_receiver_named_like_module_is_not_flagged() {
+    // `cp` is never bound to child_process in this file.
+    let found = fallback_command_lines("const cp = /x/;\ncp.exec('a');\n");
+    assert!(found.is_empty(), "{found:?}");
+}
