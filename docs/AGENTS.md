@@ -142,6 +142,23 @@ audited is the version that gets installed.
 
 - Transitive packages are audited at the version the sandbox resolves for
   their name, which can differ from the version pinned in an existing lockfile.
-- The AST analyzer still reports some `RegExp.prototype.exec()` calls as
-  `command_execution` (for example `(/re/).exec(s)` or `obj.re.exec(s)`). The
-  `context` lines make these easy to recognise; record them with `fnpm allow`.
+- The AST analyzer reports `exec`, `execSync`, `execFile`, `execFileSync`,
+  `spawn`, `spawnSync` and `fork` as `command_execution` only when the receiver
+  traces back to `child_process`: a `require('child_process')` /
+  `require('node:child_process')` binding, an inline require, destructuring, or
+  an ESM import (named, namespace or default). A module loaded with a computed
+  name (`require(name)`) is treated the same way. `.exec()` on anything else, for
+  example `(/re/).exec(s)`, `obj.re.exec(s)` or a parameter, is not reported.
+  What remains:
+  - The symbol table ignores scopes. In a file that loads `child_process`, a
+    name bound to the module anywhere is treated as the module everywhere, so a
+    regex that reuses that name in another function (common in minified
+    bundles) is still reported as `command_execution`. Record it with
+    `fnpm allow`.
+  - When `child_process` reaches the call through a function parameter, an
+    object property or a return value, the call is reported only as an `info`
+    `possible_command_execution` finding (and only in files that load
+    `child_process` or a module with a computed name), which does not change
+    the risk level. The file's `child_process_import` warning still counts.
+  - `.spawn()` / `.spawnSync()` on a receiver that cannot be resolved are still
+    reported as `command_execution`, as before.
