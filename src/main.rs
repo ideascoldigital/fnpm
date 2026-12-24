@@ -2647,7 +2647,7 @@ fn findings_of(audits: &[PackageAudit], blocking: &[String]) -> Vec<ui::Finding>
             })
         })
         .collect();
-    findings.sort_by(|a, b| b.risk.cmp(&a.risk));
+    findings.sort_by_key(|f| std::cmp::Reverse(f.risk));
     findings
 }
 
