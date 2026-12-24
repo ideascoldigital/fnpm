@@ -14,6 +14,7 @@ pub mod package_managers;
 pub mod release_age;
 pub mod report;
 pub mod security;
+pub mod ui;
 
 pub use ast_analyzer::{
     AnalysisReport, DockerfileAnalyzer, JsAnalyzer, PackageJsonAnalyzer, YamlAnalyzer,

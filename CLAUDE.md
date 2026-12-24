@@ -41,6 +41,7 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 | `src/ai_review.rs` | Optional local Ollama review of generated layers (advisory only; `--ai` flag or `ai.enabled` config) |
 | `src/detector.rs` | Package manager detection via lockfiles |
 | `src/hooks.rs` | Shell hook system for intercepting package manager commands |
+| `src/ui.rs` | Live audit view for intercepted executors (IdeasCol logo-dot loader + step rail); plain lines off-TTY |
 | `src/exec_intercept.rs` | Executor interception (npx, pnpx, bunx, dx, `<pm> dlx`): what an invocation fetches, real-binary lookup |
 | `src/package_manager.rs` | Trait definition for package managers |
 | `src/package_managers/` | Individual implementations (npm, yarn, pnpm, bun, deno) |

@@ -58,14 +58,23 @@ pub fn child_stdout() -> Stdio {
 /// Record a warning for the JSON report and print it to stderr.
 pub fn warn(message: impl Into<String>) {
     let message = message.into();
-    eprintln!(
+    let line = format!(
         "{} {}",
         colored::Colorize::bold(colored::Colorize::yellow("fnpm:")),
         message
     );
+    // A live audit view is on screen: print above it instead of through it.
+    if !crate::ui::print_above(&line) {
+        eprintln!("{line}");
+    }
     if let Ok(mut warnings) = WARNINGS.lock() {
         warnings.push(message);
     }
+}
+
+/// How many warnings were recorded so far (not drained).
+pub fn warning_count() -> usize {
+    WARNINGS.lock().map(|w| w.len()).unwrap_or_default()
 }
 
 /// Take every warning recorded so far (for the JSON report).
@@ -98,6 +107,18 @@ pub fn blocked(message: impl Into<String>) -> anyhow::Error {
 /// Was `err` caused by a security block?
 pub fn is_blocked(err: &anyhow::Error) -> bool {
     err.downcast_ref::<Blocked>().is_some()
+}
+
+static BLOCK_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// The refusal was already drawn for the user (the audit view), so the
+/// final `Error:` line would only repeat it. The exit code is unchanged.
+pub fn mark_block_shown() {
+    BLOCK_SHOWN.store(true, Ordering::Relaxed);
+}
+
+pub fn block_shown() -> bool {
+    BLOCK_SHOWN.load(Ordering::Relaxed)
 }
 
 /// Exit codes, stable for scripts and agents.

@@ -138,6 +138,30 @@ Each one goes through `fnpm intercept <tool> <args...>`, which:
 5. Runs the real binary (found on PATH, skipping fnpm's hooks) with the
    original arguments and exits with its status.
 
+What the user sees, on stderr (the tool's own stdout is untouched):
+
+```
+╭────────────────────────────────────────────────────────────────────╮
+│ ● ● ●  fnpm intercepted npx create-vite@5 my-app   I D E A S C O L │
+│ Nothing runs until the audit is done.                              │
+╰─┬──────────────────────────────────────────────────────────────────╯
+  ◇  Release age
+  │  create-vite@5.4.0 · older than 24h
+  ●  Dependency audit
+  │  12 scanned · picocolors
+  ○  Risk policy
+  │
+```
+
+The three IdeasCol logo dots (yellow, blue, red) are the loading
+indicator: one lights at a time while the audit runs. The rail then closes
+with `Audit passed · N packages · risk ▰▱▱▱▱ safe · 4.2s → running <cmd>`,
+or with the blocking findings, the `fnpm allow` command and `exit 2`.
+The live view needs an interactive terminal at least 72 columns wide.
+Pipes, CI (`CI` set), `NO_COLOR`, `TERM=dumb` and `--json` get plain
+`fnpm:` lines instead, one per finished step, with no escape codes.
+Colors use 24-bit escapes when `COLORTERM` says so, 256 colors otherwise.
+
 Invocations that fetch nothing pass straight through: `npx --version`,
 `npx -c "<cmd>"`, `pnpm exec`, `yarn exec`, `deno run main.ts`.
 `fnpm dlx <pkg>` is audited the same way. Executor hooks need no `fnpm setup`:
