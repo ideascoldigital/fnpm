@@ -171,3 +171,7 @@ audited is the version that gets installed.
     the risk level. The file's `child_process_import` warning still counts.
   - `.spawn()` / `.spawnSync()` on a receiver that cannot be resolved are still
     reported as `command_execution`, as before.
+- Files that `oxc` cannot parse are not analysed at all. The parser returns no
+  findings on syntax errors, so the regex fallback in `src/security.rs` is
+  never reached. A package that ships unparseable JavaScript can therefore look
+  cleaner than it is.

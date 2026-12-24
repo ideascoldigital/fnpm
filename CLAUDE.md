@@ -48,17 +48,20 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 Three-layer protection runs **before** package installation:
 
 1. **Install scripts** — scans `preinstall`, `install`, `postinstall` for suspicious commands
-2. **Source code** — AST analysis (primary) with regex fallback for unparseable files
+2. **Source code** — AST analysis. A regex fallback exists (`analyze_js_file_impl` in `src/security.rs`) but is currently unreachable: on parse errors the AST analyzer returns no findings instead of an error, so unparseable files get no analysis (see `docs/AGENTS.md`, Known limits)
 3. **Transitive dependencies** — recursive scanning of the dependency tree
 
 ### AST Security Analyzer
 
-The `SecurityVisitor` in `src/ast_security_analyzer.rs` uses a **symbol table** (`tracked_vars: HashMap<String, VarKind>`) to track variable types:
+The `SecurityVisitor` in `src/ast_security_analyzer.rs` builds a **symbol table** (`tracked_vars: HashMap<String, VarKind>`) in a first pass over the whole file, so declaration order does not matter. A binding can only be upgraded to a riskier kind, never downgraded (the table ignores scopes):
 
-- `VarKind::Regex` — variables assigned to `/pattern/`, `new RegExp(...)`, `RegExp(...)`, or `RegExp.prototype`
-- `VarKind::ChildProcess` — variables assigned to `require('child_process')` including destructured imports
+- `VarKind::Regex` — `/pattern/`, `new RegExp(...)`, `RegExp(...)`, `RegExp.prototype`
+- `VarKind::ChildProcess` — the `child_process` module: `require('child_process')` / `node:` / `__require` / `createRequire(...)(...)`, ESM default or namespace imports, `await import()`
+- `VarKind::ChildProcessMethod(name)` — a function taken from it: `const { exec } = require(...)`, `import { exec } from ...`
+- `VarKind::Require` — a `require`-like function (`createRequire(...)`, aliases of `require`)
+- `VarKind::DynamicModule` — a module loaded with a computed specifier (`require(name)`)
 
-This allows accurate differentiation between `regex.exec()` (safe) and `child_process.exec()` (dangerous) without relying on variable name heuristics alone.
+`exec`/`execSync`/`execFile`/`execFileSync`/`spawn`/`spawnSync`/`fork` are reported as `command_execution` only when the callee resolves to `child_process`; `regex.exec()` and other unknown receivers are not (in files that load `child_process`, an unresolved receiver becomes an `Info` finding that adds no risk).
 
 ## Machine Interface
 
