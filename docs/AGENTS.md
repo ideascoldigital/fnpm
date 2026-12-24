@@ -171,7 +171,22 @@ audited is the version that gets installed.
     the risk level. The file's `child_process_import` warning still counts.
   - `.spawn()` / `.spawnSync()` on a receiver that cannot be resolved are still
     reported as `command_execution`, as before.
-- Files that `oxc` cannot parse are not analysed at all. The parser returns no
-  findings on syntax errors, so the regex fallback in `src/security.rs` is
-  never reached. A package that ships unparseable JavaScript can therefore look
-  cleaner than it is.
+- Files that `oxc` cannot fully parse (syntax errors, Flow annotations,
+  unsupported syntax) are analysed by the line-based fallback in
+  `src/security.rs` and get an `info` `unparseable_source` finding (no risk
+  weight) that names the first syntax error. When the parser gives up, the
+  whole fallback runs. When it recovers, the AST findings are kept and the
+  fallback only adds `command_execution`, `eval_usage`, `dynamic_function` and
+  `child_process_import`-type findings on lines the AST did not already report,
+  because a recovered tree can silently lack code (an invalid character at the
+  top level ends the program there). What remains:
+  - The fallback works line by line on text. It follows direct
+    `child_process` bindings (`const cp = require(...)`, destructuring, ESM
+    imports, `const run = cp.exec`) but not scopes, parameters or properties,
+    and it does not see comments or strings: a `child_process` call written in
+    a string or comment is still reported, one split across lines is not.
+  - Its findings use the fallback's own rule ids (`system_command_execution`,
+    `eval_usage`, `dynamic_function_creation`, `external_http_request`, ...),
+    not the AST's (`command_execution`, `dynamic_function`). A resolved
+    `child_process` call is `critical` and a receiver-less `exec(` / `spawn(`
+    is a `warning`; `.exec()` on anything else is not reported.

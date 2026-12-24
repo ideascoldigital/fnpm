@@ -48,7 +48,7 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 Three-layer protection runs **before** package installation:
 
 1. **Install scripts** — scans `preinstall`, `install`, `postinstall` for suspicious commands
-2. **Source code** — AST analysis. A regex fallback exists (`analyze_js_file_impl` in `src/security.rs`) but is currently unreachable: on parse errors the AST analyzer returns no findings instead of an error, so unparseable files get no analysis (see `docs/AGENTS.md`, Known limits)
+2. **Source code** — AST analysis (`analyze_source` returns findings plus a `ParseStatus`). Files `oxc` cannot fully parse go through the line-based fallback (`regex_findings` in `src/security.rs`) and get an `Info` `unparseable_source` finding: the whole fallback when the parser gives up, and only the AST-equivalent rules on lines the AST did not report when it recovered (a recovered tree can lack code). See `docs/AGENTS.md`, Known limits
 3. **Transitive dependencies** — recursive scanning of the dependency tree
 
 ### AST Security Analyzer
