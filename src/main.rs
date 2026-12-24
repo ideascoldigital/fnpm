@@ -8,6 +8,7 @@ use std::process::Command;
 
 pub mod adapt;
 pub mod adapter;
+pub mod agent_hook;
 pub mod ai_review;
 pub mod ast_analyzer;
 pub mod ast_debug;
@@ -154,6 +155,7 @@ fn run_command(command: Commands) -> Result<()> {
         Commands::Doctor { fix, keep } => run_doctor(fix, keep)?,
         Commands::AstDebug { file, verbose } => ast_debug::execute_ast_debug(file, verbose)?,
         Commands::Mcp => mcp::serve()?,
+        Commands::Hook { agent } => execute_agent_hook(agent)?,
     }
 
     Ok(())
@@ -552,6 +554,16 @@ enum Commands {
         name = "mcp"
     )]
     Mcp,
+    /// Hooks for AI coding agents, called by the agent itself (see docs/CLAUDE_CODE.md)
+    #[command(
+        about = "Agent hook: read a pending tool call on stdin and print a decision",
+        name = "hook",
+        hide = true
+    )]
+    Hook {
+        #[command(subcommand)]
+        agent: AgentHook,
+    },
     /// Debug AST analysis for a JavaScript file
     #[command(
         about = "Show AST analysis and security issues for a JavaScript file",
@@ -579,6 +591,40 @@ enum HookAction {
     /// Show hook status and setup instructions
     #[command(name = "status")]
     Status,
+}
+
+#[derive(Subcommand)]
+enum AgentHook {
+    /// Claude Code PreToolUse hook: deny direct package-manager installs
+    #[command(name = "claude-code")]
+    ClaudeCode,
+}
+
+/// Run an agent hook. Reads the hook payload from stdin and prints at most
+/// one decision document on stdout. Always succeeds: a broken hook must not
+/// break the agent, so unreadable input means "no opinion".
+fn execute_agent_hook(agent: AgentHook) -> Result<()> {
+    use std::io::Read;
+    match agent {
+        AgentHook::ClaudeCode => {
+            if agent_hook::disabled_by_env() {
+                return Ok(());
+            }
+            let mut input = String::new();
+            if std::io::stdin()
+                .take(4 * 1024 * 1024)
+                .read_to_string(&mut input)
+                .is_err()
+            {
+                return Ok(());
+            }
+            let opts = agent_hook::Options::from_env();
+            if let Some(line) = agent_hook::claude_code_pre_tool_use(&input, &opts) {
+                println!("{line}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Get the package manager associated with a lockfile

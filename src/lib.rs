@@ -1,5 +1,6 @@
 pub mod adapt;
 pub mod adapter;
+pub mod agent_hook;
 pub mod ai_review;
 pub mod ast_analyzer;
 pub mod ast_debug;
