@@ -34,6 +34,12 @@ add_package, install, scan_installed, allow_package, list_allowed and
 package_age (register with `claude mcp add fnpm -- fnpm mcp`). A blocked
 result has `isError: false` and `decision: "blocked"`. See docs/MCP.md.
 
+Claude Code plugin (`/plugin marketplace add ideascoldigital/fnpm`, then
+`/plugin install fnpm@fnpm`): registers the MCP server, adds the `fnpm` skill
+(plugins/fnpm/skills/fnpm/SKILL.md) and a PreToolUse hook
+(`fnpm hook claude-code`) that denies direct npm/pnpm/yarn/bun/deno installs
+and asks the user before `fnpm allow`. See docs/CLAUDE_CODE.md.
+
 ## Project Structure
 
 ```
@@ -45,6 +51,7 @@ src/
 ├── report.rs            # fnpm/v1 JSON report + risk policy
 ├── release_age.rs       # minimum_release_age (native flags + range resolution)
 ├── mcp.rs               # `fnpm mcp`: MCP server over stdio
+├── agent_hook.rs        # `fnpm hook claude-code`: Claude Code PreToolUse hook
 ├── security.rs          # Security scanner (scripts, source, transitive)
 ├── ast_security_analyzer.rs # oxc-based JS analysis
 ├── detector.rs          # Package manager detection
@@ -94,6 +101,7 @@ src/
 - [README.md](README.md) - Main documentation
 - [docs/AGENTS.md](docs/AGENTS.md) - JSON output, non-interactive mode, `fnpm allow`, exit codes
 - [docs/MCP.md](docs/MCP.md) - `fnpm mcp` server: tools, registration, blocked-vs-error semantics
+- [docs/CLAUDE_CODE.md](docs/CLAUDE_CODE.md) - Claude Code plugin: MCP server, `fnpm` skill, install hook
 - [docs/SECURITY.md](docs/SECURITY.md) - Security architecture and features
 - [docs/TRANSITIVE_SECURITY.md](docs/TRANSITIVE_SECURITY.md) - Transitive dependency scanning
 - [docs/HOOKS.md](docs/HOOKS.md) - Hook system details

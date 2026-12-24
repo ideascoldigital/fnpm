@@ -33,6 +33,8 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 | `src/report.rs` | `fnpm/v1` JSON report and the `--max-risk` policy |
 | `src/release_age.rs` | `minimum_release_age`: native PM flags + npm range resolution |
 | `src/mcp.rs` | `fnpm mcp`: stdio MCP server; tools run `fnpm … --json --yes` as child processes |
+| `src/agent_hook.rs` | `fnpm hook claude-code` (hidden): Claude Code PreToolUse hook; shell-command classifier that denies direct PM installs |
+| `plugins/fnpm/` | Claude Code plugin (MCP server, `fnpm` skill, hook); marketplace in `.claude-plugin/marketplace.json` |
 | `src/security.rs` | Security scanner: install scripts, source code analysis, behavioral chains |
 | `src/ast_security_analyzer.rs` | AST-based JavaScript analysis using `oxc` (symbol table, variable tracking) |
 | `src/adapt.rs` | `fnpm adapt`: AST usage scan → anti-corruption layer (port + adapter) generation |
@@ -80,6 +82,7 @@ cargo test --test security_tests         # Security integration tests
 cargo test --test integration_tests      # CLI integration tests
 cargo test --test agent_mode_tests       # --json / --yes / exit codes / fnpm allow
 cargo test --test mcp_tests              # fnpm mcp over stdio
+cargo test --test agent_hook_tests       # fnpm hook claude-code stdin/stdout contract
 cargo test --all-features                # Everything
 ```
 
@@ -95,6 +98,7 @@ cargo test --all-features                # Everything
 
 - `skills/fnpm-dev/SKILL.md` — standard development workflow
 - `skills/fnpm-security/SKILL.md` — security audit workflow
+- `plugins/fnpm/skills/fnpm/SKILL.md` — user-facing skill shipped in the Claude Code plugin: how an agent installs packages *with* fnpm (not for developing fnpm). Keep it in sync with the CLI flags and the `fnpm/v1` report
 - `commands/dev-check.md` — checklist for standard changes
 - `commands/security-check.md` — security review checklist
 - `commands/release-smoke.md` — pre-release smoke tests
@@ -107,3 +111,4 @@ All docs live in `docs/`. Key files:
 - `docs/TRANSITIVE_SECURITY.md` — transitive dependency scanning
 - `docs/HOOKS.md` — hook system details
 - `docs/AST_ANALYSIS_GUIDE.md` — AST analysis guide
+- `docs/CLAUDE_CODE.md` — Claude Code plugin, install hook rules

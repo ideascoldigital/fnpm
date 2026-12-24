@@ -40,6 +40,14 @@ structured content. Register it with `claude mcp add fnpm -- fnpm mcp`. A
 policy block comes back as a normal result (`isError: false`,
 `decision: "blocked"`). See [MCP.md](MCP.md).
 
+## Claude Code plugin
+
+`/plugin marketplace add ideascoldigital/fnpm` then `/plugin install fnpm@fnpm`
+installs the MCP server, a `fnpm` skill with this loop, and a `PreToolUse`
+hook that denies direct `npm install` / `pnpm add` / `yarn add` / `bun add`
+(and `fnpm --no-audit`) with the fnpm command to run instead, and asks the
+user before `fnpm allow`. See [CLAUDE_CODE.md](CLAUDE_CODE.md).
+
 ## Flags
 
 | Flag | Commands | Effect |
