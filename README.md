@@ -199,7 +199,13 @@ fnpm add sharp --yes --json              # install; reviewed exception no longer
 fnpm scan --max-risk medium              # CI gate: exit 2 if node_modules has worse
 ```
 
-**[Agent & automation guide →](docs/AGENTS.md)**
+For agents that speak the Model Context Protocol, `fnpm mcp` exposes the same workflow as tools (`audit_package`, `add_package`, `allow_package`, `scan_installed`, …):
+
+```bash
+claude mcp add fnpm -- fnpm mcp
+```
+
+**[Agent & automation guide →](docs/AGENTS.md)** · **[MCP server →](docs/MCP.md)**
 
 ## 📋 Available Commands
 
@@ -211,6 +217,7 @@ fnpm scan --max-risk medium              # CI gate: exit 2 if node_modules has w
 | `fnpm add <pkg>` | Add package (`-D` dev, `--dry-run` audit only, `--max-risk <level>`) |
 | `fnpm allow <pkg>@<ver> --reason "..."` | Record a reviewed exception (`--list`, `--remove`) |
 | `fnpm scan` | Audit installed dependencies (`--max-risk` to fail CI) |
+| `fnpm mcp` | MCP server on stdio for AI agents ([docs](docs/MCP.md)) |
 | `fnpm remove <pkg>` | Remove package |
 | `fnpm adapt <pkg> [--ai]` | Generate anti-corruption layer (port + adapter); `--ai` adds local Ollama review |
 | `fnpm run <script>` | Run package script |

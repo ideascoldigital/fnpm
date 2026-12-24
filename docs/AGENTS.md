@@ -31,6 +31,15 @@ the actual package names filled in.
 Never use `--no-audit` to get past a block: it skips the scan entirely and the
 report then contains no packages to review.
 
+## MCP server
+
+Agents that speak the Model Context Protocol can use `fnpm mcp` instead of
+the CLI: the same loop as tools (`audit_package`, `allow_package`,
+`add_package`, `scan_installed`, …), each returning this report as
+structured content. Register it with `claude mcp add fnpm -- fnpm mcp`. A
+policy block comes back as a normal result (`isError: false`,
+`decision: "blocked"`). See [MCP.md](MCP.md).
+
 ## Flags
 
 | Flag | Commands | Effect |

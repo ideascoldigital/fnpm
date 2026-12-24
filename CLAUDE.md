@@ -32,6 +32,7 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 | `src/output.rs` | `--json` / `--yes` modes, `say!` macro, `Blocked` error and exit codes |
 | `src/report.rs` | `fnpm/v1` JSON report and the `--max-risk` policy |
 | `src/release_age.rs` | `minimum_release_age`: native PM flags + npm range resolution |
+| `src/mcp.rs` | `fnpm mcp`: stdio MCP server; tools run `fnpm … --json --yes` as child processes |
 | `src/security.rs` | Security scanner: install scripts, source code analysis, behavioral chains |
 | `src/ast_security_analyzer.rs` | AST-based JavaScript analysis using `oxc` (symbol table, variable tracking) |
 | `src/adapt.rs` | `fnpm adapt`: AST usage scan → anti-corruption layer (port + adapter) generation |
@@ -75,6 +76,7 @@ cargo test --lib ast_security_analyzer   # AST analyzer unit tests
 cargo test --test security_tests         # Security integration tests
 cargo test --test integration_tests      # CLI integration tests
 cargo test --test agent_mode_tests       # --json / --yes / exit codes / fnpm allow
+cargo test --test mcp_tests              # fnpm mcp over stdio
 cargo test --all-features                # Everything
 ```
 

@@ -17,6 +17,7 @@ pub mod detector;
 pub mod doctor;
 pub mod drama_animation;
 pub mod hooks;
+pub mod mcp;
 pub mod output;
 pub mod package_manager;
 pub mod package_managers;
@@ -152,6 +153,7 @@ fn run_command(command: Commands) -> Result<()> {
         Commands::Execute { command, args } => execute_command(command, args)?,
         Commands::Doctor { fix, keep } => run_doctor(fix, keep)?,
         Commands::AstDebug { file, verbose } => ast_debug::execute_ast_debug(file, verbose)?,
+        Commands::Mcp => mcp::serve()?,
     }
 
     Ok(())
@@ -251,6 +253,11 @@ fn show_custom_help() {
         "{} {}",
         "  doctor".bright_cyan().bold(),
         "Check system health and fix package manager conflicts (--fix)".bright_white()
+    );
+    println!(
+        "{} {}",
+        "  mcp".bright_cyan().bold(),
+        "Run an MCP server on stdio for AI agents (claude mcp add fnpm -- fnpm mcp)".bright_white()
     );
     println!(
         "{} {}",
@@ -539,6 +546,12 @@ enum Commands {
         )]
         keep: Option<String>,
     },
+    /// Serve fnpm's tools to AI agents over the Model Context Protocol (stdio)
+    #[command(
+        about = "Run an MCP server on stdio so AI agents can audit and install packages",
+        name = "mcp"
+    )]
+    Mcp,
     /// Debug AST analysis for a JavaScript file
     #[command(
         about = "Show AST analysis and security issues for a JavaScript file",

@@ -293,6 +293,15 @@ impl Config {
         before - self.allow.len()
     }
 
+    /// Load `<dir>/.fnpm/config.json` without depending on the process cwd
+    /// (used by `fnpm mcp`, which serves several projects from one process).
+    pub fn load_from_dir(dir: &std::path::Path) -> Result<Self> {
+        let path = dir.join(".fnpm").join("config.json");
+        let content = fs::read_to_string(&path)
+            .map_err(|_| anyhow!("No configuration found in {}", dir.display()))?;
+        Ok(serde_json::from_str(&content)?)
+    }
+
     /// Load config from `.fnpm/config.json`, or fall back to defaults if none exists.
     /// Use this in security paths so protections apply even before `fnpm setup`.
     pub fn load_or_default() -> Self {
