@@ -2642,6 +2642,53 @@ mod tests {
     }
 
     #[test]
+    fn regex_exec_does_not_raise_risk() {
+        let s = scanner();
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("parse.js"),
+            "const m = (/^copy to (.*)/).exec(line);\n\
+             const w = extractorRegExps.width.exec(root);\n\
+             function f(t2, s3) { return t2.exec(s3); }\n",
+        )
+        .unwrap();
+
+        let mut audit = empty_audit("regex-only");
+        s.scan_source_code(tmp.path(), &mut audit);
+        s.calculate_and_assign_risk(&mut audit);
+        assert!(audit.source_code_issues.is_empty());
+        assert_eq!(audit.risk_level, RiskLevel::Safe);
+    }
+
+    #[test]
+    fn unresolved_exec_in_child_process_file_is_info_only() {
+        let s = scanner();
+        let tmp = TempDir::new().unwrap();
+        // The module reaches `.exec` through a parameter, which the symbol table
+        // does not follow: only the import warning may count towards the risk.
+        fs::write(
+            tmp.path().join("run.js"),
+            "function run(m, c) { return m.exec(c); }\n\
+             run(require('child_process'), 'ls');\n",
+        )
+        .unwrap();
+
+        let mut audit = empty_audit("indirect");
+        s.scan_source_code(tmp.path(), &mut audit);
+        s.calculate_and_assign_risk(&mut audit);
+        assert!(audit
+            .source_code_issues
+            .iter()
+            .any(|i| i.issue_type == "possible_command_execution"
+                && i.severity == IssueSeverity::Info));
+        assert!(!audit
+            .source_code_issues
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Critical));
+        assert_eq!(audit.risk_score, 5, "only the child_process_import warning");
+    }
+
+    #[test]
     fn source_issue_snippet_handling() {
         let s = scanner();
         let mut audit = empty_audit("snippets");
