@@ -41,6 +41,36 @@ pub struct Config {
     /// Advisory only — never blocks any command.
     #[serde(default)]
     pub ai: AiConfig,
+    /// Packages whose audit findings were reviewed and accepted (`fnpm allow`).
+    /// They are still scanned and reported, but no longer block installs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<AllowEntry>,
+}
+
+/// A reviewed exception: "these findings in this package are acceptable".
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct AllowEntry {
+    pub package: String,
+    /// Exact version reviewed. `None` = every version (requires `--any-version`):
+    /// a new release would then skip review, so pinning is the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Why the findings are acceptable. Required, so the decision is auditable.
+    pub reason: String,
+    /// When the exception was added (RFC 3339).
+    #[serde(default)]
+    pub added_at: String,
+}
+
+impl AllowEntry {
+    /// Does this entry cover `package` at `version`?
+    pub fn covers(&self, package: &str, version: Option<&str>) -> bool {
+        self.package == package
+            && match &self.version {
+                None => true,
+                Some(v) => Some(v.as_str()) == version,
+            }
+    }
 }
 
 /// Configuration for the optional local AI review (`fnpm adapt --ai`).
@@ -134,6 +164,7 @@ impl Config {
             adapter_dir: default_adapter_dir(),
             adapter_prompt: default_adapter_prompt(),
             ai: AiConfig::default(),
+            allow: Vec::new(),
         }
     }
 
@@ -150,6 +181,7 @@ impl Config {
             adapter_dir: default_adapter_dir(),
             adapter_prompt: default_adapter_prompt(),
             ai: AiConfig::default(),
+            allow: Vec::new(),
         }
     }
 
@@ -233,6 +265,32 @@ impl Config {
 
     pub fn get_ai(&self) -> &AiConfig {
         &self.ai
+    }
+
+    pub fn get_allow(&self) -> &[AllowEntry] {
+        &self.allow
+    }
+
+    /// The exception covering `package@version`, if any.
+    pub fn find_allow(&self, package: &str, version: Option<&str>) -> Option<&AllowEntry> {
+        self.allow.iter().find(|e| e.covers(package, version))
+    }
+
+    /// Add (or replace) the exception for `entry.package@entry.version`.
+    pub fn add_allow(&mut self, entry: AllowEntry) {
+        self.allow
+            .retain(|e| !(e.package == entry.package && e.version == entry.version));
+        self.allow.push(entry);
+    }
+
+    /// Remove exceptions for `package` (only `version` if given). Returns how
+    /// many were removed.
+    pub fn remove_allow(&mut self, package: &str, version: Option<&str>) -> usize {
+        let before = self.allow.len();
+        self.allow.retain(|e| {
+            !(e.package == package && (version.is_none() || e.version.as_deref() == version))
+        });
+        before - self.allow.len()
     }
 
     /// Load config from `.fnpm/config.json`, or fall back to defaults if none exists.
@@ -325,6 +383,56 @@ mod tests {
         assert!(ai.enabled);
         assert_eq!(ai.model, "llama3.2");
         assert_eq!(ai.url, "http://localhost:11434");
+    }
+
+    fn entry(package: &str, version: Option<&str>) -> AllowEntry {
+        AllowEntry {
+            package: package.to_string(),
+            version: version.map(String::from),
+            reason: "reviewed".to_string(),
+            added_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_allow_pinned_version_only_covers_that_version() {
+        let mut config = Config::new("npm".to_string());
+        config.add_allow(entry("detect-libc", Some("2.1.2")));
+        assert!(config.find_allow("detect-libc", Some("2.1.2")).is_some());
+        assert!(config.find_allow("detect-libc", Some("2.1.3")).is_none());
+        assert!(config.find_allow("detect-libc", None).is_none());
+        assert!(config.find_allow("other", Some("2.1.2")).is_none());
+    }
+
+    #[test]
+    fn test_allow_any_version() {
+        let mut config = Config::new("npm".to_string());
+        config.add_allow(entry("vite", None));
+        assert!(config.find_allow("vite", Some("8.4.5")).is_some());
+        assert!(config.find_allow("vite", None).is_some());
+    }
+
+    #[test]
+    fn test_allow_replaces_same_key_and_removes() {
+        let mut config = Config::new("npm".to_string());
+        config.add_allow(entry("a", Some("1.0.0")));
+        config.add_allow(entry("a", Some("1.0.0")));
+        config.add_allow(entry("a", Some("2.0.0")));
+        assert_eq!(config.get_allow().len(), 2);
+        assert_eq!(config.remove_allow("a", Some("1.0.0")), 1);
+        assert_eq!(config.remove_allow("a", None), 1);
+        assert!(config.get_allow().is_empty());
+    }
+
+    #[test]
+    fn test_old_config_without_allow_still_loads() {
+        let json = r#"{"package_manager":"npm","global_cache_path":"/tmp/cache"}"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert!(config.get_allow().is_empty());
+        // and an empty list is not written back
+        assert!(!serde_json::to_string(&config)
+            .unwrap()
+            .contains("\"allow\""));
     }
 
     #[test]

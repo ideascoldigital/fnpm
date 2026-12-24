@@ -56,6 +56,7 @@ impl<'a> SecurityVisitor<'a> {
             description,
             severity,
             code_snippet,
+            context: Vec::new(),
         });
     }
 

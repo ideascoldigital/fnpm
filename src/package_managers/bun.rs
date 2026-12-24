@@ -101,10 +101,16 @@ impl PackageManager for BunManager {
     }
 
     fn update(&self, package: Option<String>) -> Result<()> {
+        let config = Config::load_or_default();
         let binary = BunManager::get_binary()?;
+        let requested: Vec<String> = package.iter().cloned().collect();
+        let age_args = enforce_supply_chain_gate(&config, &requested, "bun", &binary)?;
+
         let output = Command::new(&binary)
-            .arg("update")
-            .arg(package.unwrap_or_default())
+            .args(["update", "--ignore-scripts"])
+            .args(&age_args)
+            .stdout(crate::output::child_stdout())
+            .args(&requested)
             .env("FNPM_HOOK_ACTIVE", "1")
             .status()?;
 
@@ -134,7 +140,8 @@ impl PackageManager for BunManager {
         }
 
         let config = Config::load_or_default();
-        enforce_supply_chain_gate(&config, &[])?;
+        let bun_binary = Self::get_binary()?;
+        let age_args = enforce_supply_chain_gate(&config, &[], "bun", &bun_binary)?;
 
         // Check if there's a target lockfile that might prevent bun from creating its own
         // Temporarily rename other lockfiles so bun creates bun.lockb
@@ -151,9 +158,10 @@ impl PackageManager for BunManager {
             }
         }
 
-        let bun_binary = Self::get_binary()?;
         let status = Command::new(&bun_binary)
             .args(["install", "--ignore-scripts"])
+            .args(&age_args)
+            .stdout(crate::output::child_stdout())
             .env("FNPM_HOOK_ACTIVE", "1")
             .status()?;
 
@@ -173,7 +181,8 @@ impl PackageManager for BunManager {
 
     fn add(&self, packages: Vec<String>, dev: bool, global: bool) -> Result<()> {
         let config = Config::load_or_default();
-        enforce_supply_chain_gate(&config, &packages)?;
+        let bun_binary = Self::get_binary()?;
+        let age_args = enforce_supply_chain_gate(&config, &packages, "bun", &bun_binary)?;
 
         // Temporarily rename other lockfiles so bun creates bun.lockb
         let other_lockfiles = vec!["pnpm-lock.yaml", "yarn.lock", "package-lock.json"];
@@ -189,8 +198,8 @@ impl PackageManager for BunManager {
             }
         }
 
-        let bun_binary = Self::get_binary()?;
         let mut args = vec!["add", "--ignore-scripts"];
+        args.extend(age_args.iter().map(|a| a.as_str()));
         if dev {
             args.push("--dev");
         }
@@ -201,6 +210,7 @@ impl PackageManager for BunManager {
 
         let status = Command::new(&bun_binary)
             .args(&args)
+            .stdout(crate::output::child_stdout())
             .env("FNPM_HOOK_ACTIVE", "1")
             .status()?;
 

@@ -15,29 +15,38 @@ FNPM is a unified package manager interface built in Rust that helps teams stand
 - **Smart Lockfile Management**: Automatically syncs lockfiles across different package managers
 - **Cross-Platform**: Works on macOS, Linux, and Windows
 
+## Using fnpm as an agent
+
+Run fnpm with `--json` (one JSON report on stdout, everything else on stderr) and
+never rely on prompts: without a TTY, or with `--yes`, fnpm blocks anything above
+`--max-risk` (default `low`). Exit codes: `0` ok, `2` blocked by policy, `1` error.
+
+1. `fnpm add <pkg> --dry-run --json` — audit without installing.
+2. Read `summary.blocking`; for each package inspect `findings[]`
+   (`rule`, `file`, `line`, `snippet`, `context`) and decide if it is legitimate.
+3. `fnpm allow <pkg>@<exact-version> --reason "<why>"` — record the review.
+4. `fnpm add <pkg> --yes --json` — install (still audited).
+
+Do not use `--no-audit` to get past a block. Full reference: docs/AGENTS.md.
+
 ## Project Structure
 
 ```
 src/
-├── main.rs              # CLI entry point
-├── lib.rs               # Main library
-├── config.rs            # Configuration management
+├── main.rs              # CLI entry point and command routing
+├── lib.rs               # Library root
+├── config.rs            # .fnpm/config.json (incl. `allow` exceptions)
+├── output.rs            # --json / --yes modes, exit codes, Blocked error
+├── report.rs            # fnpm/v1 JSON report + risk policy
+├── release_age.rs       # minimum_release_age (native flags + range resolution)
+├── security.rs          # Security scanner (scripts, source, transitive)
+├── ast_security_analyzer.rs # oxc-based JS analysis
 ├── detector.rs          # Package manager detection
 ├── doctor.rs            # System diagnostics
 ├── hooks.rs             # Hook system
-├── drama_animation.rs   # Visual feedback
-├── package_manager.rs   # Package manager trait
-├── package_managers/    # Individual package manager implementations
-│   ├── npm.rs
-│   ├── yarn.rs
-│   ├── pnpm.rs
-│   ├── bun.rs
-│   └── deno.rs
-└── security/            # Security auditing modules
-    ├── mod.rs
-    ├── audit.rs
-    ├── transitive.rs
-    └── ast/             # JavaScript AST analysis
+├── adapt.rs / adapter.rs # Anti-corruption layer generation
+├── package_manager.rs   # Package manager trait + supply-chain gate
+└── package_managers/    # npm, yarn, pnpm, bun, deno
 ```
 
 ## Core Components
@@ -77,6 +86,7 @@ src/
 ## Documentation
 
 - [README.md](README.md) - Main documentation
+- [docs/AGENTS.md](docs/AGENTS.md) - JSON output, non-interactive mode, `fnpm allow`, exit codes
 - [docs/SECURITY.md](docs/SECURITY.md) - Security architecture and features
 - [docs/TRANSITIVE_SECURITY.md](docs/TRANSITIVE_SECURITY.md) - Transitive dependency scanning
 - [docs/HOOKS.md](docs/HOOKS.md) - Hook system details
@@ -98,6 +108,9 @@ fnpm setup <npm|yarn|pnpm|bun|deno>
 fnpm install
 fnpm add <package>
 fnpm add -D <package>
+fnpm add <package> --dry-run --json   # audit only, machine-readable
+fnpm allow <package>@<version> --reason "..."
+fnpm scan --json
 fnpm remove <package>
 
 # Scripts

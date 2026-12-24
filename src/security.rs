@@ -13,6 +13,9 @@ use crate::ast_security_analyzer;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PackageAudit {
     pub package_name: String,
+    /// Version actually installed in the sandbox (from its package.json).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub has_scripts: bool,
     pub preinstall: Option<String>,
     pub install: Option<String>,
@@ -45,6 +48,10 @@ pub struct SourceCodeIssue {
     pub description: String,
     pub severity: IssueSeverity,
     pub code_snippet: Option<String>,
+    /// Source lines around `line_number`, captured while the file exists
+    /// (sandbox installs replace each other, so it cannot be read later).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<crate::report::ContextLine>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,7 +80,8 @@ pub enum IssueSeverity {
     Critical,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+/// Ordered from least to most risky, so policies can compare levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RiskLevel {
     Safe,
     Low,
@@ -82,7 +90,35 @@ pub enum RiskLevel {
     Critical,
 }
 
+impl std::str::FromStr for RiskLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "safe" | "none" => Ok(RiskLevel::Safe),
+            "low" => Ok(RiskLevel::Low),
+            "medium" => Ok(RiskLevel::Medium),
+            "high" => Ok(RiskLevel::High),
+            "critical" => Ok(RiskLevel::Critical),
+            other => Err(format!(
+                "unknown risk level '{other}' (expected safe, low, medium, high or critical)"
+            )),
+        }
+    }
+}
+
 impl RiskLevel {
+    /// Lowercase name used in JSON output and on the command line.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RiskLevel::Safe => "safe",
+            RiskLevel::Low => "low",
+            RiskLevel::Medium => "medium",
+            RiskLevel::High => "high",
+            RiskLevel::Critical => "critical",
+        }
+    }
+
     fn color(&self) -> String {
         match self {
             RiskLevel::Safe => "✓ SAFE".green().bold().to_string(),
@@ -97,6 +133,9 @@ impl RiskLevel {
 pub struct SecurityScanner {
     temp_dir: PathBuf,
     package_manager: String,
+    /// Extra arguments for the sandbox install, e.g. the release-age cutoff,
+    /// so the audited version is the same one the real install will pick.
+    sandbox_install_args: Vec<String>,
 }
 
 impl SecurityScanner {
@@ -110,7 +149,19 @@ impl SecurityScanner {
         Ok(Self {
             temp_dir,
             package_manager,
+            sandbox_install_args: Vec::new(),
         })
+    }
+
+    /// Directory the audited packages are installed into.
+    pub fn sandbox_dir(&self) -> &Path {
+        &self.temp_dir
+    }
+
+    /// Pass `args` to every sandbox install (see `sandbox_install_args`).
+    pub fn with_sandbox_install_args(mut self, args: Vec<String>) -> Self {
+        self.sandbox_install_args = args;
+        self
     }
 
     /// Cleanup old audit directories that weren't properly removed
@@ -144,7 +195,7 @@ impl SecurityScanner {
 
     /// Audit a package before installing it
     pub fn audit_package(&self, package: &str) -> Result<PackageAudit> {
-        println!("{}", "🔍 Auditing package security...".cyan().bold());
+        eprintln!("{}", "🔍 Auditing package security...".cyan().bold());
 
         // Install package in temp directory with --ignore-scripts
         let install_result = self.install_in_sandbox(package);
@@ -173,7 +224,7 @@ impl SecurityScanner {
         };
 
         // Scan JavaScript source code
-        println!("{}", "   Scanning source code...".cyan());
+        eprintln!("{}", "   Scanning source code...".cyan());
         if let Some(package_dir) = package_json_path.parent() {
             self.scan_source_code(package_dir, &mut audit);
         }
@@ -199,7 +250,7 @@ impl SecurityScanner {
 
     fn install_in_sandbox_impl(&self, package: &str, verbose: bool) -> Result<()> {
         if verbose {
-            println!("   Installing {} in sandbox...", package.bright_white());
+            eprintln!("   Installing {} in sandbox...", package.bright_white());
         }
 
         // Create a minimal package.json in sandbox to prevent npm from looking in parent dirs
@@ -209,25 +260,23 @@ impl SecurityScanner {
             r#"{"name":"fnpm-sandbox","version":"1.0.0","private":true}"#,
         )?;
 
-        let status = match self.package_manager.as_str() {
-            "npm" => Command::new("npm")
-                .args(["install", package, "--ignore-scripts", "--no-save"])
-                .current_dir(&self.temp_dir) // Execute in sandbox directory
-                .output()?,
-            "pnpm" => Command::new("pnpm")
-                .args(["add", package, "--ignore-scripts"])
-                .current_dir(&self.temp_dir)
-                .output()?,
-            "yarn" => Command::new("yarn")
-                .args(["add", package, "--ignore-scripts"])
-                .current_dir(&self.temp_dir)
-                .output()?,
-            "bun" => Command::new("bun")
-                .args(["add", package, "--ignore-scripts"])
-                .current_dir(&self.temp_dir)
-                .output()?,
+        let (program, base_args): (&str, Vec<&str>) = match self.package_manager.as_str() {
+            "npm" => (
+                "npm",
+                vec!["install", package, "--ignore-scripts", "--no-save"],
+            ),
+            "pnpm" => ("pnpm", vec!["add", package, "--ignore-scripts"]),
+            "yarn" => ("yarn", vec!["add", package, "--ignore-scripts"]),
+            "bun" => ("bun", vec!["add", package, "--ignore-scripts"]),
             _ => return Err(anyhow!("Unsupported package manager for audit")),
         };
+        let status = Command::new(program)
+            .args(&base_args)
+            .args(&self.sandbox_install_args)
+            .env("FNPM_HOOK_ACTIVE", "1")
+            .env("YARN_ENABLE_SCRIPTS", "false")
+            .current_dir(&self.temp_dir) // Execute in sandbox directory
+            .output()?;
 
         if !status.status.success() {
             let stderr = String::from_utf8_lossy(&status.stderr);
@@ -356,6 +405,10 @@ impl SecurityScanner {
 
         let mut audit = PackageAudit {
             package_name: package_name.to_string(),
+            version: json
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(String::from),
             has_scripts: scripts.is_some(),
             preinstall: None,
             install: None,
@@ -411,6 +464,34 @@ impl SecurityScanner {
 
     /// Scan JavaScript source files for malicious patterns
     fn scan_source_code(&self, package_dir: &Path, audit: &mut PackageAudit) {
+        self.scan_source_code_files(package_dir, audit);
+        self.attach_source_context(audit);
+    }
+
+    /// Fill `context` for every finding while its file still exists.
+    fn attach_source_context(&self, audit: &mut PackageAudit) {
+        let mut cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for issue in audit
+            .source_code_issues
+            .iter_mut()
+            .filter(|i| i.context.is_empty())
+        {
+            let path = Path::new(&issue.file_path);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                self.temp_dir.join(path)
+            };
+            let lines = cache.entry(path.clone()).or_insert_with(|| {
+                fs::read_to_string(&path)
+                    .map(|c| c.lines().map(String::from).collect())
+                    .unwrap_or_default()
+            });
+            issue.context = crate::report::context_from_lines(lines, issue.line_number);
+        }
+    }
+
+    fn scan_source_code_files(&self, package_dir: &Path, audit: &mut PackageAudit) {
         // Find all JavaScript files
         if let Ok(entries) = self.walk_directory(package_dir) {
             for file_path in entries {
@@ -908,6 +989,7 @@ impl SecurityScanner {
             } else {
                 Some(snippet.to_string())
             },
+            context: Vec::new(),
         });
     }
 
@@ -1318,8 +1400,8 @@ impl SecurityScanner {
             return Err(anyhow!("No dependencies found to audit"));
         }
 
-        println!("{}", "🔍 Auditing installed dependencies...".cyan().bold());
-        println!(
+        eprintln!("{}", "🔍 Auditing installed dependencies...".cyan().bold());
+        eprintln!(
             "   {} {}",
             "Max depth:".bright_black(),
             max_depth.to_string().bright_white()
@@ -1434,8 +1516,8 @@ impl SecurityScanner {
     ) -> Result<TransitiveScanResult> {
         use indicatif::{ProgressBar, ProgressStyle};
 
-        println!("{}", "🔍 Scanning transitive dependencies...".cyan().bold());
-        println!(
+        eprintln!("{}", "🔍 Scanning transitive dependencies...".cyan().bold());
+        eprintln!(
             "   {} {}",
             "Max depth:".bright_black(),
             max_depth.to_string().bright_white()
@@ -1934,7 +2016,7 @@ impl SecurityScanner {
         use std::fs;
         let json = serde_json::to_string_pretty(audit)?;
         fs::write(filename, json)?;
-        println!(
+        eprintln!(
             "{} Detailed report exported to: {}",
             "✅".green(),
             filename.bright_white()
@@ -1951,7 +2033,7 @@ impl SecurityScanner {
         use std::fs;
         let json = serde_json::to_string_pretty(result)?;
         fs::write(filename, json)?;
-        println!(
+        eprintln!(
             "{} Detailed transitive scan report exported to: {}",
             "✅".green(),
             filename.bright_white()
@@ -2164,7 +2246,7 @@ impl SecurityScanner {
         }
 
         fs::write(filename, report)?;
-        println!(
+        eprintln!(
             "{} Detailed transitive scan report exported to: {}",
             "✅".green(),
             filename.bright_white()
@@ -2182,86 +2264,9 @@ impl Drop for SecurityScanner {
 
 // ---------------------------------------------------------------------------
 // Supply-chain protections (inspired by pnpm v11):
-//   - minimum_release_age: refuse versions that hit the registry too recently
+//   - minimum_release_age: see `crate::release_age`
 //   - block_exotic_subdeps: refuse non-semver specifiers (git/url/file/etc.)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub struct ReleaseAgeViolation {
-    pub package: String,
-    pub version: String,
-    pub age_minutes: u64,
-    pub required_minutes: u64,
-}
-
-/// Query the npm registry for `package` and verify its resolved version is older
-/// than `min_age_minutes`. Returns `Ok(None)` if the version is old enough, or
-/// `Ok(Some(violation))` if it is too new. Network or parse failures degrade
-/// to `Ok(None)` — fail-open is intentional so offline installs still work, but
-/// the warning helper notifies the user.
-pub fn check_release_age(
-    package: &str,
-    version_spec: &str,
-    min_age_minutes: u64,
-) -> Result<Option<ReleaseAgeViolation>> {
-    if min_age_minutes == 0 {
-        return Ok(None);
-    }
-
-    let url = format!("https://registry.npmjs.org/{}", package);
-    let resp = match reqwest::blocking::Client::new()
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-    {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
-    };
-
-    if !resp.status().is_success() {
-        return Ok(None);
-    }
-
-    let body: Value = match resp.json() {
-        Ok(v) => v,
-        Err(_) => return Ok(None),
-    };
-
-    // Resolve `version_spec` against `dist-tags` (e.g. "latest") if not a concrete version.
-    let resolved = body
-        .get("dist-tags")
-        .and_then(|t| t.get(version_spec))
-        .and_then(|v| v.as_str())
-        .unwrap_or(version_spec)
-        .to_string();
-
-    let published = match body
-        .get("time")
-        .and_then(|t| t.get(&resolved))
-        .and_then(|v| v.as_str())
-    {
-        Some(s) => s.to_string(),
-        None => return Ok(None),
-    };
-
-    let published_ts = match chrono::DateTime::parse_from_rfc3339(&published) {
-        Ok(t) => t,
-        Err(_) => return Ok(None),
-    };
-    let now = chrono::Utc::now();
-    let age_minutes = (now.timestamp() - published_ts.timestamp()).max(0) as u64 / 60;
-
-    if age_minutes < min_age_minutes {
-        Ok(Some(ReleaseAgeViolation {
-            package: package.to_string(),
-            version: resolved,
-            age_minutes,
-            required_minutes: min_age_minutes,
-        }))
-    } else {
-        Ok(None)
-    }
-}
 
 #[derive(Debug)]
 pub struct ExoticDepViolation {
@@ -2364,6 +2369,7 @@ mod tests {
     fn empty_audit(name: &str) -> PackageAudit {
         PackageAudit {
             package_name: name.to_string(),
+            version: None,
             has_scripts: false,
             preinstall: None,
             install: None,
@@ -2386,6 +2392,7 @@ mod tests {
             description: "exec call".to_string(),
             severity,
             code_snippet: Some("exec('ls')".to_string()),
+            context: Vec::new(),
         }
     }
 
@@ -2778,13 +2785,5 @@ mod tests {
     fn exotic_subdeps_missing_file_is_clean() {
         let violations = check_exotic_subdeps(Path::new("/nonexistent/package.json")).unwrap();
         assert!(violations.is_empty());
-    }
-
-    #[test]
-    fn release_age_zero_disables_check() {
-        // min_age 0 must return None without touching the network
-        assert!(check_release_age("left-pad", "latest", 0)
-            .unwrap()
-            .is_none());
     }
 }

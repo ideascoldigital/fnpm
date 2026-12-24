@@ -3,7 +3,8 @@ use colored::*;
 use std::path::Path;
 use std::process::Command;
 
-use crate::package_manager::{LockFileManager, PackageManager};
+use crate::config::Config;
+use crate::package_manager::{enforce_supply_chain_gate, LockFileManager, PackageManager};
 
 #[derive(Debug, Default)]
 pub struct DenoManager;
@@ -158,7 +159,14 @@ impl PackageManager for DenoManager {
     }
 
     fn add(&self, packages: Vec<String>, dev: bool, global: bool) -> Result<()> {
+        let config = Config::load_or_default();
         let deno_binary = Self::get_binary()?;
+        // Deno has no age filter of its own: the gate checks the named packages.
+        let requested: Vec<String> = packages
+            .iter()
+            .map(|p| p.strip_prefix("npm:").unwrap_or(p).to_string())
+            .collect();
+        enforce_supply_chain_gate(&config, &requested, "deno", &deno_binary)?;
         let mut args = vec!["add"];
         if dev {
             args.push("--dev");
@@ -181,7 +189,10 @@ impl PackageManager for DenoManager {
 
         args.extend(npm_packages.iter().map(|p| p.as_str()));
 
-        let status = Command::new(&deno_binary).args(&args).status()?;
+        let status = Command::new(&deno_binary)
+            .args(&args)
+            .stdout(crate::output::child_stdout())
+            .status()?;
 
         if !status.success() {
             return Err(anyhow!("Failed to add package using deno"));

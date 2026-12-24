@@ -4,8 +4,11 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::config::Config;
+use crate::output;
 use crate::package_managers::{BunManager, DenoManager, NpmManager, PnpmManager, YarnManager};
+use crate::release_age::{self, ReleaseAgeOutcome};
 use crate::security;
+use chrono::Utc;
 
 /// Print a warning that lifecycle scripts (preinstall/install/postinstall) were
 /// skipped, and tell the user how to run them manually if they trust the deps.
@@ -40,12 +43,18 @@ pub fn print_lifecycle_scripts_warning(manager: &str) {
     eprintln!();
 }
 
-/// Run the supply-chain pre-install gate: release-age check for any explicit
-/// `packages` being added, and exotic-specifier scan over the project's
-/// `package.json`. Returns Err if any check is violated.
-pub fn enforce_supply_chain_gate(config: &Config, packages: &[String]) -> Result<()> {
+/// Run the supply-chain pre-install gate: exotic-specifier scan over the
+/// project's `package.json` and `minimum_release_age` checks. Returns Err if
+/// any check is violated; otherwise the extra arguments the caller must pass
+/// to `manager` (run as `binary`) so it enforces the release age itself.
+pub fn enforce_supply_chain_gate(
+    config: &Config,
+    packages: &[String],
+    manager: &str,
+    binary: &str,
+) -> Result<Vec<String>> {
     if !config.is_security_audit_enabled() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     security::print_protections_banner(
@@ -72,30 +81,88 @@ pub fn enforce_supply_chain_gate(config: &Config, packages: &[String]) -> Result
                         v.specifier.yellow()
                     );
                 }
-                return Err(anyhow!(
-                    "install blocked by block_exotic_subdeps. Pin to a semver range or disable the protection in .fnpm/config.json."
+                return Err(output::blocked(
+                    "install blocked by block_exotic_subdeps. Pin to a semver range or disable the protection in .fnpm/config.json.",
                 ));
             }
         }
     }
 
-    // 2) minimum_release_age on explicitly-requested packages
+    // 2) minimum_release_age: native flags for the whole tree when the
+    //    manager supports them, plus an explicit check of requested packages.
     let min_age = config.get_minimum_release_age_minutes();
-    if min_age > 0 {
-        for raw in packages {
-            let (name, spec) = split_package_spec(raw);
-            if let Some(v) = security::check_release_age(&name, &spec, min_age)? {
-                return Err(anyhow!(
-                    "install blocked: {}@{} is {} min old (minimum_release_age = {} min). Wait or lower the threshold in .fnpm/config.json.",
-                    v.package,
-                    v.version,
-                    v.age_minutes,
-                    v.required_minutes
+    if min_age == 0 {
+        return Ok(Vec::new());
+    }
+    let native = release_age_args(config, manager, binary);
+    check_requested_packages(packages, min_age, native.is_some())?;
+
+    match native {
+        Some(args) => Ok(args),
+        None => {
+            output::warn(format!(
+                "minimum_release_age only covers the packages you name: {}",
+                no_native_age_reason(manager)
+            ));
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Native flags that make `manager` reject versions younger than the
+/// configured `minimum_release_age` across the whole dependency tree.
+/// `None` = not supported by this manager (or by the installed version).
+pub fn release_age_args(config: &Config, manager: &str, binary: &str) -> Option<Vec<String>> {
+    if !config.is_security_audit_enabled() {
+        return Some(Vec::new());
+    }
+    let min_age = config.get_minimum_release_age_minutes();
+    if min_age == 0 {
+        return Some(Vec::new());
+    }
+    // npm needs no version probe; only pnpm and bun gate on their version.
+    let version = match manager {
+        "pnpm" | "bun" => release_age::detect_tool_version(binary),
+        _ => None,
+    };
+    release_age::native_release_age_args(manager, version.as_ref(), min_age, Utc::now())
+}
+
+fn no_native_age_reason(manager: &str) -> &'static str {
+    match manager {
+        "pnpm" => "transitive dependencies are not filtered by age (needs pnpm >= 10.16)",
+        "bun" => "transitive dependencies are not filtered by age (needs bun >= 1.3)",
+        "yarn" => "Yarn cannot filter transitive dependencies by age",
+        "deno" => "Deno cannot filter transitive dependencies by age",
+        _ => "this package manager cannot filter transitive dependencies by age",
+    }
+}
+
+/// Check the packages the user asked for by name. With native support the
+/// manager already picks the newest version that is old enough for ranges
+/// and dist-tags, so only exact pins (which cannot be downgraded) are checked
+/// here, to give a readable error instead of a resolver failure.
+fn check_requested_packages(packages: &[String], min_age: u64, native: bool) -> Result<()> {
+    for raw in packages {
+        let (name, spec) = split_package_spec(raw);
+        if native && !release_age::is_exact_version(&spec) {
+            continue;
+        }
+        match release_age::check_release_age(&name, &spec, min_age) {
+            ReleaseAgeOutcome::TooNew(v) => {
+                return Err(output::blocked(format!(
+                    "install blocked: {}@{} is {} min old (minimum_release_age = {} min). Pin an older version, wait, or lower the threshold in .fnpm/config.json.",
+                    v.package, v.version, v.age_minutes, v.required_minutes
+                )));
+            }
+            ReleaseAgeOutcome::Ok { .. } => {}
+            ReleaseAgeOutcome::Unknown { reason } => {
+                output::warn(format!(
+                    "could not verify the release age of {raw}: {reason}"
                 ));
             }
         }
     }
-
     Ok(())
 }
 
@@ -135,7 +202,10 @@ pub fn run_allowed_builds(manager: &str, allow_builds: &[String]) -> Result<()> 
 
     for pkg in allow_builds {
         let mut cmd = Command::new(manager);
-        cmd.args(&rebuild_args).arg(pkg);
+        cmd.args(&rebuild_args)
+            .arg(pkg)
+            .stdout(output::child_stdout())
+            .env("FNPM_HOOK_ACTIVE", "1");
         let status = cmd.status()?;
         if !status.success() {
             eprintln!(
@@ -154,9 +224,13 @@ pub fn run_allowed_builds(manager: &str, allow_builds: &[String]) -> Result<()> 
 /// installing dependencies. `--ignore-scripts` blocks lifecycle scripts
 /// (incl. `prepare` for git deps), and `FNPM_HOOK_ACTIVE=1` prevents the
 /// shell hook from re-entering fnpm if the user has it sourced.
-pub fn build_lockfile_update_command() -> Command {
+///
+/// `extra_args` carries the release-age cutoff (`--before=...`) so a lockfile
+/// refresh cannot resolve versions the real install would have refused.
+pub fn build_lockfile_update_command(extra_args: &[String]) -> Command {
     let mut cmd = Command::new("npm");
     cmd.args(["install", "--package-lock-only", "--ignore-scripts"])
+        .args(extra_args)
         .env("FNPM_HOOK_ACTIVE", "1");
     cmd
 }
@@ -166,7 +240,11 @@ pub trait LockFileManager {
     fn get_lockfile_command(&self) -> (&str, Vec<&str>);
 
     fn update_lockfiles(&self) -> Result<()> {
-        let status = build_lockfile_update_command().status()?;
+        let config = Config::load_or_default();
+        let age_args = release_age_args(&config, "npm", "npm").unwrap_or_default();
+        let status = build_lockfile_update_command(&age_args)
+            .stdout(output::child_stdout())
+            .status()?;
 
         if !status.success() {
             return Err(anyhow!("Failed to update package-lock.json"));
@@ -211,13 +289,13 @@ mod tests {
 
     #[test]
     fn test_build_lockfile_update_command_program_is_npm() {
-        let cmd = build_lockfile_update_command();
+        let cmd = build_lockfile_update_command(&[]);
         assert_eq!(cmd.get_program(), OsStr::new("npm"));
     }
 
     #[test]
     fn test_build_lockfile_update_command_uses_install_subcommand() {
-        let cmd = build_lockfile_update_command();
+        let cmd = build_lockfile_update_command(&[]);
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(
             args.first().copied(),
@@ -229,7 +307,7 @@ mod tests {
 
     #[test]
     fn test_build_lockfile_update_command_uses_package_lock_only() {
-        let cmd = build_lockfile_update_command();
+        let cmd = build_lockfile_update_command(&[]);
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert!(
             args.iter().any(|a| *a == OsStr::new("--package-lock-only")),
@@ -244,7 +322,7 @@ mod tests {
         // execute lifecycle scripts (preinstall/install/postinstall, or
         // `prepare` on git dependencies). Regression here would let a
         // malicious dep run code during a transparent lockfile sync.
-        let cmd = build_lockfile_update_command();
+        let cmd = build_lockfile_update_command(&[]);
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert!(
             args.iter().any(|a| *a == OsStr::new("--ignore-scripts")),
@@ -254,10 +332,24 @@ mod tests {
     }
 
     #[test]
+    fn test_build_lockfile_update_command_forwards_release_age_cutoff() {
+        // A lockfile refresh must apply the same `--before` cutoff as the real
+        // install, or it could resolve versions minimum_release_age refuses.
+        let cutoff = vec!["--before=2026-12-23T20:00:00Z".to_string()];
+        let cmd = build_lockfile_update_command(&cutoff);
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert!(
+            args.contains(&OsStr::new("--before=2026-12-23T20:00:00Z")),
+            "expected the cutoff in args, got {:?}",
+            args
+        );
+    }
+
+    #[test]
     fn test_build_lockfile_update_command_marks_hook_active() {
         // Prevents the shell hook from intercepting this `npm` call and
         // recursing back into fnpm when the user has sourced .fnpm/setup.sh.
-        let cmd = build_lockfile_update_command();
+        let cmd = build_lockfile_update_command(&[]);
         let hook_env = cmd
             .get_envs()
             .find(|(k, _)| *k == OsStr::new("FNPM_HOOK_ACTIVE"));
@@ -269,7 +361,7 @@ mod tests {
     fn test_build_lockfile_update_command_does_not_install_modules() {
         // Sanity guard: no bare `install` without `--package-lock-only` —
         // we must never trigger a real install from this code path.
-        let cmd = build_lockfile_update_command();
+        let cmd = build_lockfile_update_command(&[]);
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert!(
             !args.iter().any(|a| *a == OsStr::new("--no-package-lock")),

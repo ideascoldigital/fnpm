@@ -17,15 +17,19 @@ pub mod detector;
 pub mod doctor;
 pub mod drama_animation;
 pub mod hooks;
+pub mod output;
 pub mod package_manager;
 pub mod package_managers;
+pub mod release_age;
+pub mod report;
 pub mod security;
 use config::Config;
 use detector::{cleanup_environment, detect_project_state};
 use doctor::run_doctor;
 use hooks::HookManager;
 use package_manager::create_package_manager;
-use security::SecurityScanner;
+use report::{Decision, ReportContext};
+use security::{PackageAudit, RiskLevel, SecurityScanner};
 
 #[derive(Parser)]
 #[command(
@@ -36,29 +40,62 @@ use security::SecurityScanner;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+    /// Print the result as one JSON document on stdout (human output goes to stderr)
+    #[arg(long, global = true)]
+    json: bool,
+    /// Never prompt: decide by the risk policy and block anything above it
+    #[arg(long, short = 'y', global = true)]
+    yes: bool,
 }
 
 fn main() -> Result<()> {
     // Check if we're being called from a hook to avoid CLI parsing issues
     if let Ok(bypass) = std::env::var("FNPM_BYPASS_CLI") {
         if bypass == "1" {
-            return execute_bypass_mode();
+            return finish(execute_bypass_mode());
         }
     }
 
     // Check for help before parsing to show custom help
     let args: Vec<String> = std::env::args().collect();
-    if args.len() <= 1 || args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    // Only top-level help is custom; `fnpm add --help` keeps clap's per-command
+    // help so scripts and agents can discover each command's flags.
+    if args.len() <= 1 || matches!(args[1].as_str(), "--help" | "-h") {
         show_custom_help();
         return Ok(());
     }
 
     let cli = Cli::parse();
+    output::set_json(cli.json);
+    output::set_assume_yes(cli.yes);
 
+    finish(run_command(cli.command))
+}
+
+/// Print a failed command's error and exit with a stable code:
+/// 2 when a security policy blocked it, 1 for any other failure.
+fn finish(result: Result<()>) -> Result<()> {
+    let Err(e) = result else {
+        return Ok(());
+    };
+    if e.to_string() == "Installation cancelled by user" {
+        eprintln!("{}", "❌ Installation cancelled by user".red());
+        std::process::exit(output::EXIT_ERROR);
+    }
+    eprintln!("{} {:#}", "Error:".red().bold(), e);
+    let code = if output::is_blocked(&e) {
+        output::EXIT_BLOCKED
+    } else {
+        output::EXIT_ERROR
+    };
+    std::process::exit(code);
+}
+
+fn run_command(command: Commands) -> Result<()> {
     // Note: Shell aliases are now created by the HookManager during setup
     // The old create_shell_aliases() function is deprecated
 
-    match cli.command {
+    match command {
         Commands::Setup {
             package_manager,
             no_hooks,
@@ -69,7 +106,8 @@ fn main() -> Result<()> {
             depth,
             full_report,
             save_report,
-        } => execute_scan_installed(prod_only, depth, full_report, save_report)?,
+            max_risk,
+        } => execute_scan_installed(prod_only, depth, full_report, save_report, max_risk)?,
         Commands::Add {
             package,
             dev,
@@ -78,23 +116,28 @@ fn main() -> Result<()> {
             full_report,
             save_report,
             adapter,
-        } => {
-            if let Err(e) = execute_add(
-                package,
+            dry_run,
+            max_risk,
+        } => execute_add(
+            package,
+            AddOptions {
                 dev,
                 global,
                 no_audit,
                 full_report,
                 save_report,
                 adapter,
-            ) {
-                if e.to_string() == "Installation cancelled by user" {
-                    println!("{}", "❌ Installation cancelled by user".red());
-                    std::process::exit(1);
-                }
-                return Err(e);
-            }
-        }
+                dry_run,
+                max_risk: max_risk.unwrap_or(RiskLevel::Low),
+            },
+        )?,
+        Commands::Allow {
+            package,
+            reason,
+            any_version,
+            list,
+            remove,
+        } => execute_allow(package, reason, any_version, list, remove)?,
         Commands::Adapt { package, ai } => execute_adapt(&package, ai)?,
         Commands::Remove { package } => execute_remove(package)?,
         Commands::Cache => execute_cache()?,
@@ -150,6 +193,11 @@ fn show_custom_help() {
         "{} {}",
         "  scan".bright_cyan().bold(),
         "Scan installed dependencies for malicious scripts/code".bright_white()
+    );
+    println!(
+        "{} {}",
+        "  allow".bright_cyan().bold(),
+        "Record a reviewed exception: fnpm allow pkg@1.2.3 --reason \"...\"".bright_white()
     );
     println!(
         "{} {}",
@@ -230,6 +278,16 @@ fn show_custom_help() {
         "{} {}",
         "  -V, --version".bright_cyan().bold(),
         "Print version".bright_white()
+    );
+    println!(
+        "{} {}",
+        "  --json".bright_cyan().bold(),
+        "Print the result as JSON on stdout (for scripts and AI agents)".bright_white()
+    );
+    println!(
+        "{} {}",
+        "  -y, --yes".bright_cyan().bold(),
+        "Never prompt: block anything above --max-risk instead of asking".bright_white()
     );
     println!();
     println!("{}", "Examples:".green().bold());
@@ -313,6 +371,37 @@ enum Commands {
             help = "Generate an anti-corruption barrel adapter after install (skips the prompt)"
         )]
         adapter: bool,
+        #[arg(
+            long = "dry-run",
+            help = "Audit only: report the findings without installing"
+        )]
+        dry_run: bool,
+        #[arg(
+            long = "max-risk",
+            value_name = "LEVEL",
+            help = "Highest risk accepted without review: safe, low (default), medium, high, critical"
+        )]
+        max_risk: Option<RiskLevel>,
+    },
+    /// Record a reviewed exception so a package's findings stop blocking installs
+    #[command(
+        about = "Accept the reviewed findings of a package (fnpm allow pkg@1.2.3 --reason ...)",
+        name = "allow"
+    )]
+    Allow {
+        #[arg(help = "Package and exact reviewed version, e.g. detect-libc@2.1.2")]
+        package: Option<String>,
+        #[arg(long, help = "Why the findings are acceptable (required when adding)")]
+        reason: Option<String>,
+        #[arg(
+            long = "any-version",
+            help = "Cover every version, not just the reviewed one (future releases skip review)"
+        )]
+        any_version: bool,
+        #[arg(long, help = "List the recorded exceptions")]
+        list: bool,
+        #[arg(long, help = "Remove the exception(s) for the package")]
+        remove: bool,
     },
     /// Generate an anti-corruption layer (port + adapter) from actual usage
     #[command(
@@ -351,6 +440,12 @@ enum Commands {
             help = "Save detailed security report to JSON file"
         )]
         save_report: Option<String>,
+        #[arg(
+            long = "max-risk",
+            value_name = "LEVEL",
+            help = "Exit with code 2 if any installed package is above this risk level"
+        )]
+        max_risk: Option<RiskLevel>,
     },
     /// Remove a package
     #[command(
@@ -514,16 +609,22 @@ fn sync_target_lockfile(config: &Config) -> Result<()> {
                 return Ok(());
             }
 
-            println!(
+            say!(
                 "\n{} {}",
                 "🔄 Syncing target lockfile:".cyan().bold(),
                 target_lockfile.bright_white()
             );
 
-            // Use lockfile-only command to avoid installing packages and running scripts
+            // Lockfile-only where the manager supports it, never running
+            // lifecycle scripts, and with the same release-age cutoff as the
+            // real install so the synced lockfile cannot pull in fresh versions.
+            let age_args =
+                package_manager::release_age_args(config, target_pm, target_pm).unwrap_or_default();
             let status = match target_pm {
                 "npm" => Command::new("npm")
-                    .args(["install", "--package-lock-only"])
+                    .args(["install", "--package-lock-only", "--ignore-scripts"])
+                    .args(&age_args)
+                    .env("FNPM_HOOK_ACTIVE", "1")
                     .status()?,
                 "yarn" => {
                     // Yarn 1.x has issues with node_modules from other PMs
@@ -537,7 +638,14 @@ fn sync_target_lockfile(config: &Config) -> Result<()> {
                     }
 
                     let result = Command::new("yarn")
-                        .args(["install", "--pure-lockfile", "--ignore-engines"])
+                        .args([
+                            "install",
+                            "--pure-lockfile",
+                            "--ignore-engines",
+                            "--ignore-scripts",
+                        ])
+                        .env("YARN_ENABLE_SCRIPTS", "false")
+                        .env("FNPM_HOOK_ACTIVE", "1")
                         .status();
 
                     // Restore node_modules
@@ -552,10 +660,13 @@ fn sync_target_lockfile(config: &Config) -> Result<()> {
                     result?
                 }
                 "pnpm" => Command::new("pnpm")
-                    .args(["install", "--lockfile-only"])
+                    .args(["install", "--lockfile-only", "--ignore-scripts"])
+                    .args(&age_args)
+                    .env("FNPM_HOOK_ACTIVE", "1")
                     .status()?,
                 "bun" => Command::new("bun")
-                    .args(["install", "--no-save"])
+                    .args(["install", "--no-save", "--ignore-scripts"])
+                    .args(&age_args)
                     .env("FNPM_HOOK_ACTIVE", "1")
                     .status()?,
                 "deno" => Command::new("deno").args(["cache", "--reload"]).status()?,
@@ -598,7 +709,7 @@ fn sync_target_lockfile(config: &Config) -> Result<()> {
                 }
             }
 
-            println!(
+            say!(
                 "{} {}",
                 "✓ Target lockfile updated:".green(),
                 target_lockfile.bright_white()
@@ -950,6 +1061,12 @@ fn resolve_pm_selection(detection: &detector::PmDetection) -> Result<String> {
 }
 
 fn execute_install(package: String) -> Result<()> {
+    // `fnpm install <pkg>` adds a package: send it through the audited path
+    // instead of straight to the package manager.
+    if !package.is_empty() {
+        return execute_add(vec![package], AddOptions::default());
+    }
+
     // Use load_or_default so fresh clones still get supply-chain protections
     // (ignore-scripts, minimum_release_age, block_exotic_subdeps) before the
     // user has run `fnpm setup`.
@@ -961,31 +1078,42 @@ fn execute_install(package: String) -> Result<()> {
                 .ok()
                 .and_then(|d| d.lockfiles.first().map(|(_, pm)| pm.clone()))
                 .unwrap_or_else(|| "npm".to_string());
-            eprintln!(
-                "{} no .fnpm/config.json found — using defaults with detected manager: {}",
-                "fnpm:".yellow().bold(),
-                pm.bright_white()
-            );
+            output::warn(format!(
+                "no .fnpm/config.json found — using defaults with detected manager: {pm}"
+            ));
             Config::new(pm)
         }
     };
-    let pm = create_package_manager(
-        config.get_package_manager(),
-        Some(config.global_cache_path.clone()),
-    )?;
 
-    let result = pm.install(if package.is_empty() {
-        None
-    } else {
-        Some(package)
-    });
-
-    // Sync target lockfile if configured
-    if result.is_ok() {
+    let outcome = (|| -> Result<Decision> {
+        let pm = create_package_manager(
+            config.get_package_manager(),
+            Some(config.global_cache_path.clone()),
+        )?;
+        pm.install(None)?;
         sync_target_lockfile(&config)?;
-    }
+        Ok(Decision::Installed)
+    })();
 
-    result
+    if output::is_json() {
+        let (decision, reason) = decision_of(&outcome);
+        let ctx = ReportContext {
+            command: "install",
+            requested: &[],
+            max_risk: RiskLevel::Low,
+            interactive: output::is_interactive(),
+            config: &config,
+            source_root: None,
+        };
+        let mut report = report::build_report(&ctx, [], decision, reason, output::take_warnings());
+        if decision == Decision::Installed {
+            report.next_steps.push(
+                "Lockfile dependencies are not audited by install: run `fnpm scan --json` to audit what is now in node_modules.".to_string(),
+            );
+        }
+        report::print(&report);
+    }
+    outcome.map(|_| ())
 }
 
 fn execute_scan_installed(
@@ -993,198 +1121,183 @@ fn execute_scan_installed(
     depth: Option<usize>,
     full_report: bool,
     save_report: Option<String>,
+    max_risk: Option<RiskLevel>,
 ) -> Result<()> {
     let config = Config::load()?;
     let mut scan_depth = depth.unwrap_or_else(|| config.get_transitive_scan_depth());
     scan_depth = scan_depth.min(5); // cap to avoid huge traversals
+    let policy = max_risk.unwrap_or(RiskLevel::Low);
 
     let include_dev_dependencies = !prod_only;
     let scanner = SecurityScanner::new(config.get_package_manager().to_string())?;
     let result = scanner.scan_installed_dependencies(include_dev_dependencies, scan_depth)?;
 
-    scanner.display_transitive_summary_with_options(&result, full_report);
+    if !output::is_json() {
+        scanner.display_transitive_summary_with_options(&result, full_report);
 
-    // Always export a Markdown report to avoid overwhelming the terminal
-    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let markdown_filename = if let Some(ref filename) = save_report {
-        let base = Path::new(filename);
-        let stem = base
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("fnpm-scan-report");
-        let md_name = format!("{}-{}.md", stem, timestamp);
-        md_name
-    } else {
-        format!("fnpm-scan-report-{}.md", timestamp)
-    };
-
-    scanner.export_transitive_to_markdown(&result, &markdown_filename)?;
+        // Export a Markdown report to avoid overwhelming the terminal
+        let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let markdown_filename = if let Some(ref filename) = save_report {
+            let stem = Path::new(filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("fnpm-scan-report");
+            format!("{}-{}.md", stem, timestamp)
+        } else {
+            format!("fnpm-scan-report-{}.md", timestamp)
+        };
+        scanner.export_transitive_to_markdown(&result, &markdown_filename)?;
+    }
 
     if let Some(filename) = save_report {
         scanner.export_transitive_to_json(&result, &filename)?;
     }
 
+    let blocking = report::blocking_packages(result.package_audits.values(), policy, &config);
+
+    if output::is_json() {
+        let cwd = std::env::current_dir().ok();
+        let ctx = ReportContext {
+            command: "scan",
+            requested: &[],
+            max_risk: policy,
+            interactive: output::is_interactive(),
+            config: &config,
+            source_root: cwd.as_deref(),
+        };
+        let report = report::build_report(
+            &ctx,
+            result.package_audits.values(),
+            Decision::Audited,
+            None,
+            output::take_warnings(),
+        );
+        report::print(&report);
+    }
+
+    // Only fail on risk when a policy was asked for explicitly (CI use).
+    if max_risk.is_some() && !blocking.is_empty() {
+        return Err(output::blocked(format!(
+            "{} installed package(s) exceed the '{}' risk policy: {}",
+            blocking.len(),
+            policy.as_str(),
+            blocking.join(", ")
+        )));
+    }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_add(
-    packages: Vec<String>,
+/// Flags of `fnpm add` (and `fnpm install <pkg>`).
+struct AddOptions {
     dev: bool,
     global: bool,
     no_audit: bool,
     full_report: bool,
     save_report: Option<String>,
     adapter: bool,
-) -> Result<()> {
+    /// Audit only; never run the package manager.
+    dry_run: bool,
+    /// Highest risk level accepted without review.
+    max_risk: RiskLevel,
+}
+
+impl Default for AddOptions {
+    fn default() -> Self {
+        Self {
+            dev: false,
+            global: false,
+            no_audit: false,
+            full_report: false,
+            save_report: None,
+            adapter: false,
+            dry_run: false,
+            max_risk: RiskLevel::Low,
+        }
+    }
+}
+
+fn execute_add(packages: Vec<String>, opts: AddOptions) -> Result<()> {
     let config = Config::load()?;
+    let interactive = output::is_interactive();
+    let pm_name = config.get_package_manager().to_string();
 
     // Skip audit for global installs or if explicitly disabled
-    let should_audit = !global && !no_audit && config.is_security_audit_enabled();
+    let should_audit = !opts.global && !opts.no_audit && config.is_security_audit_enabled();
+    if opts.no_audit {
+        output::warn("security audit skipped (--no-audit): nothing was scanned");
+    }
 
-    if should_audit {
-        // Audit each package before installing
-        let scanner = SecurityScanner::new(config.get_package_manager().to_string())?;
-        let mut had_risky_packages = false;
-        let transitive_depth = config.get_transitive_scan_depth();
+    let scanner = if should_audit {
+        // Audit the same versions the real install will resolve.
+        let sandbox_args =
+            package_manager::release_age_args(&config, &pm_name, &pm_name).unwrap_or_default();
+        Some(SecurityScanner::new(pm_name.clone())?.with_sandbox_install_args(sandbox_args))
+    } else {
+        None
+    };
 
-        for package in &packages {
-            println!(
-                "\n{} {}",
-                "🔐 Security check for:".bright_cyan().bold(),
-                package.bright_white()
-            );
+    let mut audits: Vec<PackageAudit> = Vec::new();
+    let outcome = run_add(
+        &config,
+        &packages,
+        &opts,
+        interactive,
+        scanner.as_ref(),
+        &mut audits,
+    );
 
-            // Scan with transitive dependencies if depth > 0
-            if transitive_depth > 0 {
-                println!(
-                    "   {} {} {}",
-                    "Scanning depth:".bright_black(),
-                    transitive_depth.to_string().bright_white(),
-                    "(includes transitive dependencies)".bright_black()
-                );
+    if output::is_json() {
+        let (decision, reason) = decision_of(&outcome);
+        let ctx = ReportContext {
+            command: "add",
+            requested: &packages,
+            max_risk: opts.max_risk,
+            interactive,
+            config: &config,
+            source_root: scanner.as_ref().map(|s| s.sandbox_dir()),
+        };
+        let report = report::build_report(
+            &ctx,
+            audits.iter(),
+            decision,
+            reason,
+            output::take_warnings(),
+        );
+        report::print(&report);
+    }
 
-                match scanner.scan_transitive_dependencies(package, transitive_depth) {
-                    Ok(result) => {
-                        scanner.display_transitive_summary_with_options(&result, full_report);
+    outcome.map(|_| ())
+}
 
-                        // Show main package analysis
-                        scanner.display_main_package_from_transitive(&result, package, full_report);
-
-                        // Save report if requested
-                        if let Some(ref filename) = save_report {
-                            let report_file = if packages.len() > 1 {
-                                format!("{}-{}", package.replace(['/', '@'], "-"), filename)
-                            } else {
-                                filename.clone()
-                            };
-                            if let Err(e) = scanner.export_transitive_to_json(&result, &report_file)
-                            {
-                                eprintln!(
-                                    "{} Failed to save report: {}",
-                                    "⚠️".yellow(),
-                                    e.to_string().bright_black()
-                                );
-                            }
-                        }
-
-                        // Check if we found high-risk packages
-                        if result.high_risk_count > 0 || result.medium_risk_count > 0 {
-                            had_risky_packages = true;
-
-                            // Ask for confirmation
-                            use inquire::Confirm;
-                            let message = if result.high_risk_count > 0 {
-                                format!(
-                                    "⚠️  Found {} high-risk package(s) in dependency tree. Continue anyway?",
-                                    result.high_risk_count
-                                )
-                            } else {
-                                format!(
-                                    "Found {} medium-risk package(s) in dependency tree. Continue?",
-                                    result.medium_risk_count
-                                )
-                            };
-
-                            let should_continue = Confirm::new(&message)
-                                .with_default(result.high_risk_count == 0)
-                                .prompt()
-                                .map_err(|e| anyhow!(e))?;
-
-                            if !should_continue {
-                                return Err(anyhow!("Installation cancelled by user"));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "{} {}",
-                            "⚠️  Warning: Failed to scan dependencies:".yellow(),
-                            e
-                        );
-                        eprintln!("{}", "   Proceeding with installation...".yellow());
-                    }
-                }
-            } else {
-                // Original single package audit
-                match scanner.audit_package(package) {
-                    Ok(audit) => {
-                        scanner.display_audit_report_with_options(&audit, full_report);
-
-                        // Save report if requested
-                        if let Some(ref filename) = save_report {
-                            let report_file = if packages.len() > 1 {
-                                format!("{}-{}", package.replace(['/', '@'], "-"), filename)
-                            } else {
-                                filename.clone()
-                            };
-                            if let Err(e) = scanner.export_audit_to_json(&audit, &report_file) {
-                                eprintln!(
-                                    "{} Failed to save report: {}",
-                                    "⚠️".yellow(),
-                                    e.to_string().bright_black()
-                                );
-                            }
-                        }
-
-                        // Track if any package was risky
-                        if audit.risk_level != security::RiskLevel::Safe {
-                            had_risky_packages = true;
-                        }
-
-                        // Ask for confirmation if risky
-                        if !scanner.ask_confirmation(&audit)? {
-                            eprintln!(
-                                "DEBUG: User rejected - returning error WITHOUT calling pm.add()"
-                            );
-                            return Err(anyhow!("Installation cancelled by user"));
-                        }
-                        eprintln!("DEBUG: User accepted - will proceed to pm.add()");
-                    }
-                    Err(e) => {
-                        eprintln!("{} {}", "⚠️  Warning: Failed to audit package:".yellow(), e);
-                        eprintln!("{}", "   Proceeding with installation...".yellow());
-                    }
-                }
-            }
+/// Map a command outcome to the report's decision and reason.
+fn decision_of(outcome: &Result<Decision>) -> (Decision, Option<String>) {
+    match outcome {
+        Ok(decision) => (*decision, None),
+        Err(e) if output::is_blocked(e) => (Decision::Blocked, Some(e.to_string())),
+        Err(e) if e.to_string() == "Installation cancelled by user" => {
+            (Decision::Blocked, Some(e.to_string()))
         }
+        Err(e) => (Decision::Failed, Some(format!("{e:#}"))),
+    }
+}
 
-        // Show appropriate message based on risk
-        if had_risky_packages {
-            println!(
-                "\n{}",
-                "⚠️  Proceeding with installation (risks acknowledged by user)"
-                    .yellow()
-                    .bold()
-            );
-        } else {
-            println!(
-                "\n{}",
-                "✅ Security audit passed - proceeding with installation"
-                    .green()
-                    .bold()
-            );
+fn run_add(
+    config: &Config,
+    packages: &[String],
+    opts: &AddOptions,
+    interactive: bool,
+    scanner: Option<&SecurityScanner>,
+    audits: &mut Vec<PackageAudit>,
+) -> Result<Decision> {
+    if let Some(scanner) = scanner {
+        audit_before_install(config, packages, opts, interactive, scanner, audits)?;
+    }
+
+    if opts.dry_run {
+        if !output::is_json() {
+            say!("{}", "ℹ️  --dry-run: nothing was installed".cyan());
         }
+        return Ok(Decision::Audited);
     }
 
     // Only proceed with installation if audit passed (or was skipped)
@@ -1192,28 +1305,182 @@ fn execute_add(
         config.get_package_manager(),
         Some(config.global_cache_path.clone()),
     )?;
-
-    let result = pm.add(packages.clone(), dev, global);
+    pm.add(packages.to_vec(), opts.dev, opts.global)?;
 
     // Sync target lockfile if configured and not installing globally
-    if result.is_ok() && !global {
-        sync_target_lockfile(&config)?;
-        offer_adapter_layer(&config, &packages, adapter);
+    if !opts.global {
+        sync_target_lockfile(config)?;
+        offer_adapter_layer(config, packages, opts.adapter, interactive);
+    }
+    Ok(Decision::Installed)
+}
+
+/// Audit every requested package (with its dependency tree up to the
+/// configured depth) and apply the risk policy. Interactive sessions are
+/// asked; anything else is blocked when the policy is exceeded.
+fn audit_before_install(
+    config: &Config,
+    packages: &[String],
+    opts: &AddOptions,
+    interactive: bool,
+    scanner: &SecurityScanner,
+    audits: &mut Vec<PackageAudit>,
+) -> Result<()> {
+    let human = !output::is_json();
+    let transitive_depth = config.get_transitive_scan_depth();
+
+    for package in packages {
+        if human {
+            say!(
+                "\n{} {}",
+                "🔐 Security check for:".bright_cyan().bold(),
+                package.bright_white()
+            );
+        }
+        let report_file = opts.save_report.as_ref().map(|filename| {
+            if packages.len() > 1 {
+                format!("{}-{}", package.replace(['/', '@'], "-"), filename)
+            } else {
+                filename.clone()
+            }
+        });
+
+        if transitive_depth > 0 {
+            if human {
+                say!(
+                    "   {} {} {}",
+                    "Scanning depth:".bright_black(),
+                    transitive_depth.to_string().bright_white(),
+                    "(includes transitive dependencies)".bright_black()
+                );
+            }
+            match scanner.scan_transitive_dependencies(package, transitive_depth) {
+                Ok(result) => {
+                    if human {
+                        scanner.display_transitive_summary_with_options(&result, opts.full_report);
+                        scanner.display_main_package_from_transitive(
+                            &result,
+                            package,
+                            opts.full_report,
+                        );
+                    }
+                    if let Some(file) = &report_file {
+                        if let Err(e) = scanner.export_transitive_to_json(&result, file) {
+                            output::warn(format!("failed to save report: {e}"));
+                        }
+                    }
+                    audits.extend(result.package_audits.into_values());
+                }
+                Err(e) => handle_scan_failure(package, e, interactive)?,
+            }
+        } else {
+            match scanner.audit_package(package) {
+                Ok(audit) => {
+                    if human {
+                        scanner.display_audit_report_with_options(&audit, opts.full_report);
+                    }
+                    if let Some(file) = &report_file {
+                        if let Err(e) = scanner.export_audit_to_json(&audit, file) {
+                            output::warn(format!("failed to save report: {e}"));
+                        }
+                    }
+                    audits.push(audit);
+                }
+                Err(e) => handle_scan_failure(package, e, interactive)?,
+            }
+        }
     }
 
-    result
+    let blocking = report::blocking_packages(audits.iter(), opts.max_risk, config);
+    let exceptions = audits
+        .iter()
+        .filter(|a| a.risk_level > opts.max_risk)
+        .count()
+        - blocking.len();
+
+    if blocking.is_empty() {
+        if human {
+            let note = if exceptions > 0 {
+                format!(" ({exceptions} reviewed exception(s) applied via fnpm allow)")
+            } else {
+                String::new()
+            };
+            say!(
+                "\n{}{}",
+                "✅ Security audit passed - proceeding".green().bold(),
+                note.bright_black()
+            );
+        }
+        return Ok(());
+    }
+
+    let worst = audits
+        .iter()
+        .map(|a| a.risk_level)
+        .max()
+        .unwrap_or(RiskLevel::Safe);
+
+    if interactive {
+        use inquire::Confirm;
+        let message = format!(
+            "{} package(s) above the '{}' risk policy ({}). Continue anyway?",
+            blocking.len(),
+            opts.max_risk.as_str(),
+            blocking.join(", ")
+        );
+        let proceed = Confirm::new(&message)
+            .with_default(worst < RiskLevel::High)
+            .with_help_message("Non-interactive runs block instead; reviewed packages can be allowed with `fnpm allow`")
+            .prompt()
+            .map_err(|e| anyhow!(e))?;
+        if !proceed {
+            return Err(anyhow!("Installation cancelled by user"));
+        }
+        say!(
+            "\n{}",
+            "⚠️  Proceeding with installation (risks acknowledged by user)"
+                .yellow()
+                .bold()
+        );
+        return Ok(());
+    }
+
+    Err(output::blocked(format!(
+        "{} package(s) exceed the '{}' risk policy: {}. Review the findings, then `fnpm allow <pkg>@<version> --reason \"...\"` or raise --max-risk.",
+        blocking.len(),
+        opts.max_risk.as_str(),
+        blocking.join(", ")
+    )))
+}
+
+/// The audit itself failed (sandbox install error, registry down...).
+/// A person can decide to go ahead; an unattended run must not install code
+/// nobody looked at.
+fn handle_scan_failure(package: &str, err: anyhow::Error, interactive: bool) -> Result<()> {
+    if interactive {
+        eprintln!(
+            "{} {}",
+            "⚠️  Warning: Failed to audit package:".yellow(),
+            err
+        );
+        eprintln!("{}", "   Proceeding with installation...".yellow());
+        return Ok(());
+    }
+    Err(output::blocked(format!(
+        "could not audit {package}: {err:#}. Refusing to install unaudited code without a prompt (use --no-audit to skip the audit explicitly)."
+    )))
 }
 
 /// After a successful install, generate anti-corruption barrel adapters.
 /// With `forced` (--adapter flag) they are created directly; otherwise the
 /// user is asked per package if the config enables the prompt. Failures here
 /// never fail the install — the package is already on disk.
-fn offer_adapter_layer(config: &Config, packages: &[String], forced: bool) {
+fn offer_adapter_layer(config: &Config, packages: &[String], forced: bool, interactive: bool) {
     for spec in packages {
         let package_name = adapter::package_name_from_spec(spec);
 
         let create = forced
-            || (config.is_adapter_prompt_enabled() && {
+            || (interactive && config.is_adapter_prompt_enabled() && {
                 use inquire::Confirm;
                 Confirm::new(&format!(
                     "Create anti-corruption layer (barrel adapter) for '{package_name}'?"
@@ -1233,19 +1500,19 @@ fn offer_adapter_layer(config: &Config, packages: &[String], forced: bool) {
 
         match adapter::generate_barrel(Path::new("."), config.get_adapter_dir(), spec) {
             Ok(adapter::BarrelOutcome::Created(path)) => {
-                println!(
+                say!(
                     "{} {}",
                     "🧱 Adapter created:".bright_green().bold(),
                     path.display().to_string().bright_white()
                 );
-                println!(
+                say!(
                     "   {} {}",
                     "Import from it instead of".bright_black(),
                     format!("'{package_name}'").bright_white()
                 );
             }
             Ok(adapter::BarrelOutcome::AlreadyExists(path)) => {
-                println!(
+                say!(
                     "{} {}",
                     "🧱 Adapter already exists (left untouched):".yellow(),
                     path.display().to_string().bright_white()
@@ -1704,6 +1971,158 @@ fn show_hook_status(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Parse `add` arguments received from a shell hook (`npm install -D foo`).
+/// Flags are dropped from the package list, including the value that
+/// follows `--save-report`.
+fn parse_bypass_add_args(args: &[String]) -> (Vec<String>, AddOptions) {
+    let mut opts = AddOptions::default();
+    let mut packages = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-D" | "--save-dev" => opts.dev = true,
+            "-g" | "--global" => opts.global = true,
+            "--no-audit" => opts.no_audit = true,
+            "--full-report" => opts.full_report = true,
+            "--adapter" => opts.adapter = true,
+            "--dry-run" => opts.dry_run = true,
+            "--save-report" => opts.save_report = iter.next().cloned(),
+            "--max-risk" => {
+                if let Some(level) = iter.next().and_then(|l| l.parse().ok()) {
+                    opts.max_risk = level;
+                }
+            }
+            flag if flag.starts_with('-') => {}
+            package => packages.push(package.to_string()),
+        }
+    }
+    (packages, opts)
+}
+
+/// Split `name@version` / `@scope/name@version` into its parts.
+fn split_name_version(spec: &str) -> (String, Option<String>) {
+    let (scope, rest) = match spec.strip_prefix('@') {
+        Some(rest) => ("@", rest),
+        None => ("", spec),
+    };
+    match rest.split_once('@') {
+        Some((name, version)) if !version.is_empty() => {
+            (format!("{scope}{name}"), Some(version.to_string()))
+        }
+        _ => (spec.trim_end_matches('@').to_string(), None),
+    }
+}
+
+/// `fnpm allow`: record, list or remove reviewed exceptions.
+fn execute_allow(
+    package: Option<String>,
+    reason: Option<String>,
+    any_version: bool,
+    list: bool,
+    remove: bool,
+) -> Result<()> {
+    let mut config = Config::load()?;
+
+    let Some(spec) = package.filter(|_| !list) else {
+        if output::is_json() {
+            let doc = serde_json::json!({
+                "schema": report::SCHEMA,
+                "command": "allow",
+                "ok": true,
+                "allow": config.get_allow(),
+            });
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+        } else if config.get_allow().is_empty() {
+            say!(
+                "No reviewed exceptions. Add one with: fnpm allow <pkg>@<version> --reason \"...\""
+            );
+        } else {
+            say!("{}", "Reviewed exceptions (.fnpm/config.json):".bold());
+            for e in config.get_allow() {
+                say!(
+                    "  • {}@{}  {}",
+                    e.package.bright_white(),
+                    e.version.as_deref().unwrap_or("*"),
+                    e.reason.bright_black()
+                );
+            }
+        }
+        return Ok(());
+    };
+
+    let (name, version) = split_name_version(&spec);
+
+    if remove {
+        let removed = config.remove_allow(&name, version.as_deref());
+        if removed == 0 {
+            return Err(anyhow!("no exception recorded for {spec}"));
+        }
+        config.save()?;
+        if output::is_json() {
+            let doc = serde_json::json!({
+                "schema": report::SCHEMA, "command": "allow", "ok": true,
+                "removed": removed, "allow": config.get_allow(),
+            });
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+        } else {
+            say!(
+                "{} removed {} exception(s) for {}",
+                "✓".green(),
+                removed,
+                spec
+            );
+        }
+        return Ok(());
+    }
+
+    let reason = reason
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| {
+            anyhow!("--reason is required: say why the findings are acceptable, e.g. --reason \"regex.exec(), not child_process\"")
+        })?;
+
+    match &version {
+        Some(v) if !release_age::is_exact_version(v) => {
+            return Err(anyhow!(
+                "'{v}' is not an exact version: allow the version you reviewed, e.g. {name}@1.2.3"
+            ));
+        }
+        None if !any_version => {
+            return Err(anyhow!(
+                "pin the reviewed version (e.g. {name}@1.2.3) so a new release is reviewed again, or pass --any-version"
+            ));
+        }
+        _ => {}
+    }
+
+    let entry = config::AllowEntry {
+        package: name,
+        version: if any_version { None } else { version },
+        reason,
+        added_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    };
+    config.add_allow(entry.clone());
+    config.save()?;
+
+    if output::is_json() {
+        let doc = serde_json::json!({
+            "schema": report::SCHEMA, "command": "allow", "ok": true,
+            "added": entry, "allow": config.get_allow(),
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        say!(
+            "{} {}@{} allowed: {}",
+            "✓".green(),
+            entry.package.bright_white(),
+            entry.version.as_deref().unwrap_or("*"),
+            entry.reason.bright_black()
+        );
+    }
+    Ok(())
+}
+
 fn execute_bypass_mode() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -1718,45 +2137,15 @@ fn execute_bypass_mode() -> Result<()> {
 
     let result = match args[1].as_str() {
         "install" => {
-            let package = if args.len() > 2 {
-                Some(args[2].clone())
-            } else {
-                None
-            };
-            let res = pm.install(package);
-            if res.is_ok() {
-                sync_target_lockfile(&config)?;
-            }
-            res
+            let package = args.get(2).cloned().unwrap_or_default();
+            execute_install(package)
         }
         "add" => {
             if args.len() < 3 {
                 return Err(anyhow!("Package name required for add command"));
             }
-            let packages = args[2..].to_vec();
-            let dev = packages.iter().any(|p| p == "-D" || p == "--save-dev");
-            let global = packages.iter().any(|p| p == "-g" || p == "--global");
-            let no_audit = packages.iter().any(|p| p == "--no-audit");
-            let full_report = packages.iter().any(|p| p == "--full-report");
-            let adapter = packages.iter().any(|p| p == "--adapter");
-            let save_report = packages
-                .iter()
-                .position(|p| p == "--save-report")
-                .and_then(|i| packages.get(i + 1).map(|s| s.to_string()));
-
-            let clean_packages: Vec<String> = packages
-                .into_iter()
-                .filter(|p| !p.starts_with('-'))
-                .collect();
-            execute_add(
-                clean_packages,
-                dev,
-                global,
-                no_audit,
-                full_report,
-                save_report,
-                adapter,
-            )
+            let (clean_packages, opts) = parse_bypass_add_args(&args[2..]);
+            execute_add(clean_packages, opts)
         }
         "remove" => {
             if args.len() < 3 {
@@ -2035,4 +2424,66 @@ rm -f "$0"
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod agent_mode_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn bypass_add_args_drop_flags_and_their_values() {
+        let (packages, opts) = parse_bypass_add_args(&args(&[
+            "-D",
+            "lodash",
+            "--save-report",
+            "report.json",
+            "--max-risk",
+            "high",
+            "@scope/pkg@1.0.0",
+            "--whatever",
+        ]));
+        // The report file name used to be treated as a package to install.
+        assert_eq!(packages, vec!["lodash", "@scope/pkg@1.0.0"]);
+        assert!(opts.dev);
+        assert_eq!(opts.save_report.as_deref(), Some("report.json"));
+        assert_eq!(opts.max_risk, RiskLevel::High);
+    }
+
+    #[test]
+    fn bypass_add_args_default_policy_is_low() {
+        let (_, opts) = parse_bypass_add_args(&args(&["left-pad"]));
+        assert_eq!(opts.max_risk, RiskLevel::Low);
+        assert!(!opts.dry_run && !opts.no_audit);
+    }
+
+    #[test]
+    fn split_name_version_handles_scopes() {
+        assert_eq!(
+            split_name_version("detect-libc@2.1.2"),
+            ("detect-libc".to_string(), Some("2.1.2".to_string()))
+        );
+        assert_eq!(
+            split_name_version("@astrojs/starlight@0.43.4"),
+            ("@astrojs/starlight".to_string(), Some("0.43.4".to_string()))
+        );
+        assert_eq!(
+            split_name_version("@astrojs/starlight"),
+            ("@astrojs/starlight".to_string(), None)
+        );
+        assert_eq!(split_name_version("vite"), ("vite".to_string(), None));
+        assert_eq!(split_name_version("vite@"), ("vite".to_string(), None));
+    }
+
+    #[test]
+    fn decision_maps_blocked_and_failed() {
+        let blocked: Result<Decision> = Err(output::blocked("too new"));
+        assert_eq!(decision_of(&blocked).0, Decision::Blocked);
+        let failed: Result<Decision> = Err(anyhow!("npm exploded"));
+        assert_eq!(decision_of(&failed).0, Decision::Failed);
+        assert_eq!(decision_of(&Ok(Decision::Installed)).0, Decision::Installed);
+    }
 }

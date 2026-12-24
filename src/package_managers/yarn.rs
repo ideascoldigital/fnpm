@@ -80,10 +80,18 @@ impl PackageManager for YarnManager {
     }
 
     fn update(&self, package: Option<String>) -> Result<()> {
+        let config = Config::load_or_default();
         let binary = YarnManager::get_binary()?;
+        let requested: Vec<String> = package.iter().cloned().collect();
+        let age_args = enforce_supply_chain_gate(&config, &requested, "yarn", &binary)?;
+
+        // YARN_ENABLE_SCRIPTS=false handles Yarn Berry; --ignore-scripts handles Yarn Classic.
         let output = Command::new(&binary)
-            .arg("upgrade")
-            .arg(package.unwrap_or_default())
+            .args(["upgrade", "--ignore-scripts"])
+            .args(&age_args)
+            .stdout(crate::output::child_stdout())
+            .args(&requested)
+            .env("YARN_ENABLE_SCRIPTS", "false")
             .status()?;
 
         if !output.success() {
@@ -107,12 +115,14 @@ impl PackageManager for YarnManager {
         }
 
         let config = Config::load_or_default();
-        enforce_supply_chain_gate(&config, &[])?;
-
         let yarn_binary = Self::get_binary()?;
+        let age_args = enforce_supply_chain_gate(&config, &[], "yarn", &yarn_binary)?;
+
         // YARN_ENABLE_SCRIPTS=false handles Yarn Berry; --ignore-scripts handles Yarn Classic.
         let status = Command::new(&yarn_binary)
             .args(["install", "--ignore-scripts"])
+            .args(&age_args)
+            .stdout(crate::output::child_stdout())
             .env("YARN_ENABLE_SCRIPTS", "false")
             .status()?;
 
@@ -127,9 +137,11 @@ impl PackageManager for YarnManager {
 
     fn add(&self, packages: Vec<String>, dev: bool, global: bool) -> Result<()> {
         let config = Config::load_or_default();
-        enforce_supply_chain_gate(&config, &packages)?;
+        let yarn_binary = Self::get_binary()?;
+        let age_args = enforce_supply_chain_gate(&config, &packages, "yarn", &yarn_binary)?;
 
         let mut args = vec!["add", "--ignore-scripts"];
+        args.extend(age_args.iter().map(|a| a.as_str()));
         if dev {
             args.push("--dev");
         }
@@ -138,9 +150,9 @@ impl PackageManager for YarnManager {
         }
         args.extend(packages.iter().map(|p| p.as_str()));
 
-        let yarn_binary = Self::get_binary()?;
         let status = Command::new(&yarn_binary)
             .args(&args)
+            .stdout(crate::output::child_stdout())
             .env("YARN_ENABLE_SCRIPTS", "false")
             .status()?;
 

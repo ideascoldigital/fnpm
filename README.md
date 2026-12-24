@@ -188,6 +188,19 @@ Configure in `.fnpm/config.json`:
 
 **[Full security documentation →](docs/SECURITY.md)** · **[Transitive scanning guide →](docs/TRANSITIVE_SECURITY.md)**
 
+## 🤖 Scripts, CI and AI Agents
+
+fnpm runs without a terminal: `--json` prints one JSON report on stdout (findings with file, line and the surrounding source), `--yes` never prompts and **blocks** anything above `--max-risk` instead of accepting it, and exit codes are stable (`0` ok, `2` blocked by policy, `1` error).
+
+```bash
+fnpm add sharp --dry-run --json          # audit only
+fnpm allow detect-libc@2.1.2 --reason "fixed ldd --version call"   # record the review
+fnpm add sharp --yes --json              # install; reviewed exception no longer blocks
+fnpm scan --max-risk medium              # CI gate: exit 2 if node_modules has worse
+```
+
+**[Agent & automation guide →](docs/AGENTS.md)**
+
 ## 📋 Available Commands
 
 | Command | Description |
@@ -195,7 +208,9 @@ Configure in `.fnpm/config.json`:
 | `fnpm` | Interactive setup wizard |
 | `fnpm setup <pm>` | Setup with specific package manager (npm/yarn/pnpm/bun/deno) |
 | `fnpm install` | Install dependencies |
-| `fnpm add <pkg>` | Add package (`-D` for dev dependency) |
+| `fnpm add <pkg>` | Add package (`-D` dev, `--dry-run` audit only, `--max-risk <level>`) |
+| `fnpm allow <pkg>@<ver> --reason "..."` | Record a reviewed exception (`--list`, `--remove`) |
+| `fnpm scan` | Audit installed dependencies (`--max-risk` to fail CI) |
 | `fnpm remove <pkg>` | Remove package |
 | `fnpm adapt <pkg> [--ai]` | Generate anti-corruption layer (port + adapter); `--ai` adds local Ollama review |
 | `fnpm run <script>` | Run package script |
@@ -204,6 +219,7 @@ Configure in `.fnpm/config.json`:
 | `fnpm doctor --fix [--keep <pm>]` | Remove conflicting lockfiles, keep one |
 | `fnpm hooks status\|create\|remove` | Manage hooks |
 | `fnpm --version` / `fnpm --help` | Version / help |
+| `--json` / `--yes` | Global: JSON report on stdout / never prompt (block above policy) |
 
 ## 🛠️ Development
 

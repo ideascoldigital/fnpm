@@ -28,7 +28,10 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 |------|---------|
 | `src/main.rs` | CLI entry point and command routing |
 | `src/lib.rs` | Library root, re-exports modules |
-| `src/config.rs` | Configuration management (`.fnpm/config.json`) |
+| `src/config.rs` | Configuration management (`.fnpm/config.json`, incl. `allow` exceptions) |
+| `src/output.rs` | `--json` / `--yes` modes, `say!` macro, `Blocked` error and exit codes |
+| `src/report.rs` | `fnpm/v1` JSON report and the `--max-risk` policy |
+| `src/release_age.rs` | `minimum_release_age`: native PM flags + npm range resolution |
 | `src/security.rs` | Security scanner: install scripts, source code analysis, behavioral chains |
 | `src/ast_security_analyzer.rs` | AST-based JavaScript analysis using `oxc` (symbol table, variable tracking) |
 | `src/adapt.rs` | `fnpm adapt`: AST usage scan → anti-corruption layer (port + adapter) generation |
@@ -56,12 +59,22 @@ The `SecurityVisitor` in `src/ast_security_analyzer.rs` uses a **symbol table** 
 
 This allows accurate differentiation between `regex.exec()` (safe) and `child_process.exec()` (dangerous) without relying on variable name heuristics alone.
 
+## Machine Interface
+
+fnpm must stay drivable by scripts and agents (see `docs/AGENTS.md`):
+
+- In JSON mode stdout carries exactly one JSON document. Human output goes through `say!` (stdout normally, stderr in JSON mode); wrapped package-manager commands use `.stdout(output::child_stdout())`.
+- Never prompt unless `output::is_interactive()`. Unattended runs block above policy, they never accept.
+- Security refusals return `output::blocked(...)` so the process exits with code 2.
+- Every command that installs must pass `enforce_supply_chain_gate` and append the args it returns.
+
 ## Testing
 
 ```bash
 cargo test --lib ast_security_analyzer   # AST analyzer unit tests
 cargo test --test security_tests         # Security integration tests
 cargo test --test integration_tests      # CLI integration tests
+cargo test --test agent_mode_tests       # --json / --yes / exit codes / fnpm allow
 cargo test --all-features                # Everything
 ```
 
