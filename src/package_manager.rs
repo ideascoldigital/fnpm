@@ -63,7 +63,10 @@ pub fn enforce_supply_chain_gate(
         config.get_allow_builds(),
     );
 
-    // 1) block_exotic_subdeps on top-level package.json
+    // 1) block_exotic_subdeps: the packages asked for by name...
+    check_requested_specifiers(config, packages)?;
+
+    // ...and the dependencies already declared in package.json
     if config.is_block_exotic_subdeps() {
         let path = Path::new("package.json");
         if path.exists() {
@@ -107,6 +110,34 @@ pub fn enforce_supply_chain_gate(
             Ok(Vec::new())
         }
     }
+}
+
+/// Refuse requested packages whose specifier is a git/URL/file/GitHub source
+/// (`github:user/repo`, `evil@git+https://...`). Call it before auditing, so
+/// fnpm never even downloads them into the sandbox.
+pub fn check_requested_specifiers(config: &Config, packages: &[String]) -> Result<()> {
+    if !config.is_security_audit_enabled() || !config.is_block_exotic_subdeps() {
+        return Ok(());
+    }
+    let exotic = exotic_requested(packages);
+    if exotic.is_empty() {
+        return Ok(());
+    }
+    Err(output::blocked(format!(
+        "install blocked by block_exotic_subdeps: {} is not a registry package. Use a semver range from the registry or disable the protection in .fnpm/config.json.",
+        exotic.join(", ")
+    )))
+}
+
+fn exotic_requested(packages: &[String]) -> Vec<String> {
+    packages
+        .iter()
+        .filter(|raw| {
+            let (_, spec) = split_package_spec(raw);
+            security::is_exotic_specifier(raw) || security::is_exotic_specifier(&spec)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Native flags that make `manager` reject versions younger than the
@@ -329,6 +360,43 @@ mod tests {
             "expected --ignore-scripts in args, got {:?}",
             args
         );
+    }
+
+    #[test]
+    fn test_exotic_requested_packages_are_detected() {
+        let raw = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            exotic_requested(&raw(&[
+                "lodash",
+                "lodash@^4.17.21",
+                "@scope/pkg",
+                "@scope/pkg@1.0.0",
+                "npm:left-pad@1.3.0",
+                "github:evil/repo",
+                "evil/repo",
+                "evil@git+https://example.com/evil.git",
+                "https://example.com/evil.tgz",
+                "git@github.com:evil/repo.git",
+            ])),
+            raw(&[
+                "github:evil/repo",
+                "evil/repo",
+                "evil@git+https://example.com/evil.git",
+                "https://example.com/evil.tgz",
+                "git@github.com:evil/repo.git",
+            ])
+        );
+    }
+
+    #[test]
+    fn test_exotic_requested_respects_config() {
+        let mut config = Config::new("npm".to_string());
+        let pkgs = vec!["github:evil/repo".to_string()];
+        assert!(output::is_blocked(
+            &check_requested_specifiers(&config, &pkgs).unwrap_err()
+        ));
+        config.block_exotic_subdeps = false;
+        assert!(check_requested_specifiers(&config, &pkgs).is_ok());
     }
 
     #[test]

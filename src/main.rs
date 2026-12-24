@@ -1302,6 +1302,10 @@ fn run_add(
     scanner: Option<&SecurityScanner>,
     audits: &mut Vec<PackageAudit>,
 ) -> Result<Decision> {
+    // Before any download: a git/URL/file source would otherwise be fetched
+    // into the audit sandbox.
+    package_manager::check_requested_specifiers(config, packages)?;
+
     if let Some(scanner) = scanner {
         audit_before_install(config, packages, opts, interactive, scanner, audits)?;
     }

@@ -2301,7 +2301,7 @@ pub fn check_exotic_subdeps(package_json_path: &Path) -> Result<Vec<ExoticDepVio
     Ok(violations)
 }
 
-fn is_exotic_specifier(spec: &str) -> bool {
+pub fn is_exotic_specifier(spec: &str) -> bool {
     let s = spec.trim();
     if s.is_empty() {
         return false;

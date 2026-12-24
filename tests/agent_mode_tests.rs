@@ -173,6 +173,24 @@ fn install_blocked_without_json_still_exits_2() {
 
 #[test]
 #[serial]
+fn add_refuses_exotic_specifiers_before_downloading() {
+    let dir = project(r#"{"name":"t","version":"1.0.0"}"#);
+    let out = fnpm(&dir)
+        .args(["add", "github:evil/repo", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let doc = stdout_json(&out);
+    assert_eq!(doc["decision"], "blocked");
+    assert_eq!(
+        doc["summary"]["scanned"], 0,
+        "nothing may be fetched for audit"
+    );
+    assert!(doc["reason"].as_str().unwrap().contains("github:evil/repo"));
+}
+
+#[test]
+#[serial]
 fn invalid_max_risk_is_rejected() {
     let dir = project(r#"{"name":"t","version":"1.0.0"}"#);
     fnpm(&dir)
