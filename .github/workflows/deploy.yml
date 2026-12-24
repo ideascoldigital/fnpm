@@ -15,10 +15,10 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact_name: fnpm-linux-amd64
-          - os: macos-latest
+          - os: macos-15
             target: x86_64-apple-darwin
             artifact_name: fnpm-macos-amd64
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact_name: fnpm-macos-arm64
           - os: windows-latest
