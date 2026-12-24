@@ -185,10 +185,53 @@ exit $LASTEXITCODE
 # {hook_version}
 # This script intercepts {package_manager} commands and redirects them to fnpm
 
-# Prevent infinite loops - if this variable is set, we're already inside a hook
-if [ -n "$FNPM_HOOK_ACTIVE" ]; then
-    echo "❌ FNPM hook recursion detected. Please check your PATH configuration." >&2
+# Run the real {package_manager}, skipping this hook directory on PATH.
+fnpm_exec_real() {{
+    REAL_CMD=""
+
+    # Common locations for package managers
+    COMMON_PATHS="/usr/local/bin /opt/homebrew/bin /usr/bin $HOME/.bun/bin $HOME/.local/bin"
+
+    for path in $COMMON_PATHS; do
+        if [ -x "$path/{package_manager}" ]; then
+            REAL_CMD="$path/{package_manager}"
+            break
+        fi
+    done
+
+    # If not found in common paths, search PATH excluding .fnpm
+    if [ -z "$REAL_CMD" ]; then
+        HOOK_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
+
+        for path in $(echo $PATH | tr ':' '\n'); do
+            # Convert to absolute path for comparison
+            abs_path="$(cd "$path" 2>/dev/null && pwd)" || continue
+
+            # Skip if this is the .fnpm directory
+            if [ "$abs_path" = "$HOOK_DIR" ]; then
+                continue
+            fi
+
+            if [ -x "$path/{package_manager}" ]; then
+                REAL_CMD="$path/{package_manager}"
+                break
+            fi
+        done
+    fi
+
+    if [ -n "$REAL_CMD" ]; then
+        exec "$REAL_CMD" "$@"
+    fi
+    echo "❌ Could not find real {package_manager} command" >&2
+    echo "💡 Try using the full path: /usr/local/bin/{package_manager} $@" >&2
     exit 1
+}}
+
+# fnpm itself started this command (a sandbox install for an audit, a
+# lockfile refresh...) and has already applied its checks: run the real
+# {package_manager}. Failing here would make audits scan nothing.
+if [ -n "$FNPM_HOOK_ACTIVE" ]; then
+    fnpm_exec_real "$@"
 fi
 
 # Get the directory where this script is located
@@ -354,51 +397,9 @@ case "$1" in
             echo ""
         fi
         
-        # Set flag to prevent recursion
+        # Mark the real command so a nested {package_manager} call passes through
         export FNPM_HOOK_ACTIVE=1
-        
-        # Execute the real package manager command
-        # Try common locations first to avoid PATH issues
-        REAL_CMD=""
-        
-        # Common locations for package managers
-        COMMON_PATHS="/usr/local/bin /opt/homebrew/bin /usr/bin $HOME/.bun/bin $HOME/.local/bin"
-        
-        for path in $COMMON_PATHS; do
-            if [ -x "$path/{package_manager}" ]; then
-                REAL_CMD="$path/{package_manager}"
-                break
-            fi
-        done
-        
-        # If not found in common paths, search PATH excluding .fnpm
-        if [ -z "$REAL_CMD" ]; then
-            # Get the absolute path of this script's directory
-            HOOK_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
-            
-            for path in $(echo $PATH | tr ':' '\n'); do
-                # Convert to absolute path for comparison
-                abs_path="$(cd "$path" 2>/dev/null && pwd)" || continue
-                
-                # Skip if this is the .fnpm directory
-                if [ "$abs_path" = "$HOOK_DIR" ]; then
-                    continue
-                fi
-                
-                if [ -x "$path/{package_manager}" ]; then
-                    REAL_CMD="$path/{package_manager}"
-                    break
-                fi
-            done
-        fi
-        
-        if [ -n "$REAL_CMD" ]; then
-            exec "$REAL_CMD" "$@"
-        else
-            echo "❌ Could not find real {package_manager} command" >&2
-            echo "💡 Try using the full path: /usr/local/bin/{package_manager} $@" >&2
-            exit 1
-        fi
+        fnpm_exec_real "$@"
         ;;
 esac
 "#,
@@ -446,11 +447,9 @@ REM FNPM Hook for {package_manager}
 REM {hook_version}
 REM This script intercepts {package_manager} commands and redirects them to fnpm
 
-REM Prevent infinite loops
-if defined FNPM_HOOK_ACTIVE (
-    echo ❌ FNPM hook recursion detected. Please check your PATH configuration. >&2
-    exit /b 1
-)
+REM fnpm itself started this command (sandbox install for an audit,
+REM lockfile refresh...) and has already applied its checks: run the real one.
+if defined FNPM_HOOK_ACTIVE goto :find_real
 
 if not exist ".fnpm\config.json" (
     if /i "%1"=="install" goto :allow_fresh
@@ -506,6 +505,7 @@ echo.
 REM Set flag to prevent recursion
 set FNPM_HOOK_ACTIVE=1
 
+:find_real
 REM Find and execute the real package manager
 set REAL_CMD=
 set SCRIPT_DIR=%~dp0
@@ -548,6 +548,7 @@ exit /b 1
 
 :execute_real
 "%REAL_CMD%" %*
+exit /b %ERRORLEVEL%
 
 :install
 echo.
@@ -700,14 +701,12 @@ param(
     [string[]]$Arguments
 )
 
-# Prevent infinite loops
-if ($env:FNPM_HOOK_ACTIVE -eq "1") {{
-    Write-Error "❌ FNPM hook recursion detected. Please check your PATH configuration."
-    exit 1
-}}
+# fnpm itself started this command (sandbox install for an audit, lockfile
+# refresh...) and has already applied its checks: run the real one.
+$passthrough = $env:FNPM_HOOK_ACTIVE -eq "1"
 
 $command = $Arguments[0]
-if (-not (Test-Path ".fnpm\config.json")) {{
+if (-not $passthrough -and -not (Test-Path ".fnpm\config.json")) {{
     if ($command -in @("dlx", "x", "exec")) {{
         # Executors are audited with fnpm defaults, no setup needed.
     }} elseif ($command -in @("install", "i", "add", "a", "remove", "rm", "uninstall")) {{
@@ -730,11 +729,11 @@ function Invoke-FnpmIntercept {{
     exit $LASTEXITCODE
 }}
 
-if ({deno_run_ps}) {{
+if (-not $passthrough -and ({deno_run_ps})) {{
     Invoke-FnpmIntercept
 }}
 
-switch ($command) {{
+switch ($(if ($passthrough) {{ "__fnpm_passthrough__" }} else {{ $command }})) {{
     {{ $_ -in @("install", "i") }} {{
         Write-Host ""
         Write-Host "⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm"
@@ -842,7 +841,7 @@ switch ($command) {{
             }} catch {{}}
         }}
 
-        if (-not $isScript) {{
+        if (-not $isScript -and -not $passthrough) {{
             Write-Host ""
             Write-Host "⚠️  Command '$command' is not yet supported by FNPM hooks" -ForegroundColor Yellow
             Write-Host "📝 Help us improve! Report this command at:" -ForegroundColor Cyan

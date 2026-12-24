@@ -1667,13 +1667,19 @@ impl SecurityScanner {
 
                     result.package_audits.insert(current_package.clone(), audit);
                 }
+                Err(e) if depth == 0 => {
+                    // Nothing was audited: never report this as a pass.
+                    pb.finish_and_clear();
+                    return Err(e.context(format!("could not scan {current_package}")));
+                }
                 Err(e) => {
-                    pb.println(format!(
-                        "   {} Failed to scan {}: {}",
-                        "⚠".yellow(),
-                        current_package.bright_black(),
-                        e.to_string().bright_black()
-                    ));
+                    // pb.println is hidden when stderr is not a terminal;
+                    // warnings must reach scripts and the JSON report too.
+                    pb.suspend(|| {
+                        crate::output::warn(format!(
+                            "dependency {current_package} could not be scanned: {e}"
+                        ))
+                    });
                 }
             }
         }
@@ -2702,6 +2708,15 @@ mod tests {
 
     fn scanner() -> SecurityScanner {
         SecurityScanner::new("npm".to_string()).expect("failed to create scanner")
+    }
+
+    #[test]
+    fn transitive_scan_fails_when_the_root_cannot_be_scanned() {
+        // Regression: a failed sandbox install used to yield an empty result
+        // that the policy read as "audit passed" with nothing scanned.
+        let scanner = SecurityScanner::new("no-such-manager".to_string()).unwrap();
+        let result = scanner.scan_transitive_dependencies("left-pad", 2);
+        assert!(result.is_err(), "root scan failure must be an error");
     }
 
     fn empty_audit(name: &str) -> PackageAudit {

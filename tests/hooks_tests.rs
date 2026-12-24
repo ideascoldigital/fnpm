@@ -796,3 +796,45 @@ fn test_intercept_skips_its_own_hook_on_path() {
         .code(7)
         .stdout(predicate::str::contains("real-"));
 }
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn test_hook_passes_through_when_fnpm_started_the_command() {
+    // Regression: with .fnpm on PATH by absolute path, fnpm's own sandbox
+    // install (`npm install` with FNPM_HOOK_ACTIVE=1) hit the hook, which
+    // exited with "recursion detected" — so audits scanned nothing.
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    get_fnpm_command()
+        .current_dir(root)
+        .arg("setup")
+        .arg("npm")
+        .assert()
+        .success();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = bin.join("npm");
+        fs::write(&fake, "#!/bin/sh\necho \"real-npm $*\"\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}:{}",
+        root.join(".fnpm").display(),
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // Either the fake or a system npm (common paths are tried first) runs;
+    // what matters is that the hook hands over instead of failing.
+    Command::new(root.join(".fnpm/npm"))
+        .current_dir(root)
+        .env("FNPM_HOOK_ACTIVE", "1")
+        .env("PATH", path)
+        .arg("--version")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("recursion").not());
+}
