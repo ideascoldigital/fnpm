@@ -27,6 +27,7 @@ Keep FNPM stable, secure, and reproducible while accelerating development work.
 
 - `skills/fnpm-dev/SKILL.md`: standard development and validation workflow.
 - `skills/fnpm-security/SKILL.md`: security audit workflow and blocking criteria.
+- `plugins/fnpm/skills/fnpm/SKILL.md`: user-facing skill for agents that install packages with fnpm (shipped in the Claude Code plugin, see `docs/CLAUDE_CODE.md`).
 
 ## Local Commands
 

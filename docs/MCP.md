@@ -27,6 +27,9 @@ Project-scoped, checked into the repository as `.mcp.json`:
 }
 ```
 
+The Claude Code plugin registers the server for you, together with a skill
+and an install hook: see [CLAUDE_CODE.md](CLAUDE_CODE.md).
+
 Any MCP client that launches stdio servers works the same way: command
 `fnpm`, argument `mcp`. The server works on the directory it was started in;
 every tool also accepts a `cwd` argument to target another project.

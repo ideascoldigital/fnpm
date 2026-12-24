@@ -205,7 +205,14 @@ For agents that speak the Model Context Protocol, `fnpm mcp` exposes the same wo
 claude mcp add fnpm -- fnpm mcp
 ```
 
-**[Agent & automation guide →](docs/AGENTS.md)** · **[MCP server →](docs/MCP.md)**
+In Claude Code, the `fnpm` plugin bundles the MCP server, a skill for the audit loop and a hook that redirects direct `npm install` / `pnpm add` / `yarn add` / `bun add` to fnpm:
+
+```text
+/plugin marketplace add ideascoldigital/fnpm
+/plugin install fnpm@fnpm
+```
+
+**[Agent & automation guide →](docs/AGENTS.md)** · **[MCP server →](docs/MCP.md)** · **[Claude Code plugin →](docs/CLAUDE_CODE.md)**
 
 ## 📋 Available Commands
 

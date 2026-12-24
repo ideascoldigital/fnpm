@@ -1,0 +1,19 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "fnpm",
+  "description": "fnpm for AI coding agents: audited JavaScript package installs.",
+  "owner": {
+    "name": "Ideascol Digital",
+    "url": "https://github.com/ideascoldigital"
+  },
+  "plugins": [
+    {
+      "name": "fnpm",
+      "description": "Install JavaScript packages through fnpm's supply-chain audit: MCP tools, an install skill, and a hook that sends direct npm/pnpm/yarn/bun/deno installs to fnpm.",
+      "source": "./plugins/fnpm",
+      "category": "security",
+      "homepage": "https://github.com/ideascoldigital/fnpm/blob/main/docs/CLAUDE_CODE.md",
+      "license": "MIT"
+    }
+  ]
+}
