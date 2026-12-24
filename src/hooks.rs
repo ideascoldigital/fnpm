@@ -4,6 +4,12 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
+use crate::exec_intercept::EXECUTORS;
+
+/// Written into every generated hook. Bump it when the hooks change so
+/// `fnpm source` regenerates older ones.
+pub const HOOK_VERSION_MARKER: &str = "fnpm-hook-version: 2";
+
 /// Hook system for intercepting package manager commands
 pub struct HookManager {
     package_manager: String,
@@ -60,7 +66,10 @@ impl HookManager {
         }
 
         let mut hook_files = vec!["aliases.sh".to_string(), "setup.sh".to_string()];
-        for pm in ["npm", "yarn", "pnpm", "bun", "deno"] {
+        for pm in ["npm", "yarn", "pnpm", "bun", "deno"]
+            .iter()
+            .chain(EXECUTORS)
+        {
             hook_files.push(pm.to_string());
             hook_files.push(format!("{pm}.bat"));
             hook_files.push(format!("{pm}.ps1"));
@@ -83,19 +92,16 @@ impl HookManager {
     }
 
     fn create_unix_hooks(&self) -> Result<()> {
-        let hook_content = self.generate_unix_hook_script();
-        let hook_path = format!(".fnpm/{}", self.package_manager);
-        std::fs::write(&hook_path, hook_content)?;
-
-        // Make the hook executable
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&hook_path)?.permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&hook_path, perms)?;
+        write_executable(
+            &format!(".fnpm/{}", self.package_manager),
+            &self.generate_unix_hook_script(),
+        )?;
+        for tool in EXECUTORS {
+            write_executable(
+                &format!(".fnpm/{tool}"),
+                &self.generate_unix_executor_hook(tool),
+            )?;
         }
-
         Ok(())
     }
 
@@ -110,7 +116,64 @@ impl HookManager {
         let ps_path = format!(".fnpm/{}.ps1", self.package_manager);
         fs::write(&ps_path, ps_script)?;
 
+        for tool in EXECUTORS {
+            fs::write(
+                format!(".fnpm/{tool}.bat"),
+                self.generate_windows_executor_batch(tool),
+            )?;
+            fs::write(
+                format!(".fnpm/{tool}.ps1"),
+                self.generate_powershell_executor_hook(tool),
+            )?;
+        }
+
         Ok(())
+    }
+
+    /// Hook for a standalone executor (npx, pnpx, bunx, dx): fnpm audits what
+    /// it is about to download, then runs the real binary with the same args.
+    fn generate_unix_executor_hook(&self, tool: &str) -> String {
+        let fnpm_path = self.get_fnpm_executable_path();
+        format!(
+            r#"#!/bin/bash
+# FNPM Hook for {tool}
+# {HOOK_VERSION_MARKER}
+# fnpm audits the package {tool} is about to download, then runs the real {tool}.
+FNPM_BYPASS_CLI=1 exec "{fnpm_path}" intercept {tool} "$@"
+"#
+        )
+    }
+
+    fn generate_windows_executor_batch(&self, tool: &str) -> String {
+        let fnpm_path = self.get_fnpm_executable_path();
+        format!(
+            r#"@echo off
+REM FNPM Hook for {tool}
+REM {HOOK_VERSION_MARKER}
+REM fnpm audits the package {tool} is about to download, then runs the real {tool}.
+setlocal
+set FNPM_BYPASS_CLI=1
+"{fnpm_path}" intercept {tool} %*
+exit /b %ERRORLEVEL%
+"#
+        )
+    }
+
+    fn generate_powershell_executor_hook(&self, tool: &str) -> String {
+        let fnpm_path = self.get_fnpm_executable_path();
+        format!(
+            r#"# FNPM Hook for {tool}
+# {HOOK_VERSION_MARKER}
+# fnpm audits the package {tool} is about to download, then runs the real {tool}.
+$env:FNPM_BYPASS_CLI = "1"
+try {{
+    & "{fnpm_path}" intercept {tool} @args
+}} finally {{
+    Remove-Item Env:FNPM_BYPASS_CLI -ErrorAction SilentlyContinue
+}}
+exit $LASTEXITCODE
+"#
+        )
     }
 
     fn generate_unix_hook_script(&self) -> String {
@@ -119,6 +182,7 @@ impl HookManager {
         format!(
             r#"#!/bin/bash
 # FNPM Hook for {package_manager}
+# {hook_version}
 # This script intercepts {package_manager} commands and redirects them to fnpm
 
 # Prevent infinite loops - if this variable is set, we're already inside a hook
@@ -136,6 +200,9 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 # `add`, `remove` commands need this fallback; other commands still require setup.
 if [ ! -f "$PROJECT_ROOT/.fnpm/config.json" ]; then
     case "$1" in
+        "dlx"|"x"|"exec"{deno_run_fresh})
+            # Executors are audited with fnpm defaults, no setup needed.
+            ;;
         "install"|"i"|"add"|"a"|"remove"|"rm"|"uninstall")
             echo "⚠️  No .fnpm/config.json found — using fnpm defaults (ignore-scripts, min-release-age=1440m, block-exotic=on)." >&2
             echo "   Run 'fnpm setup' to customize." >&2
@@ -189,13 +256,7 @@ case "$1" in
         shift
         FNPM_BYPASS_CLI=1 exec {fnpm_path} remove "$@"
         ;;
-    "run"|"r")
-        echo ""
-        echo "⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm"
-        echo ""
-        shift
-        FNPM_BYPASS_CLI=1 exec {fnpm_path} run "$@"
-        ;;
+{run_case}
     "list"|"ls")
         echo ""
         echo "⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm"
@@ -241,24 +302,19 @@ case "$1" in
             echo ""
             echo "⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm"
         else
-            echo ""
-            echo "⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm"
-            echo ""
-            FNPM_BYPASS_CLI=1 exec {fnpm_path} dlx "$@"
+            # Audited by fnpm, then run by the real executor with the same args.
+            FNPM_BYPASS_CLI=1 exec {fnpm_path} intercept {package_manager} dlx "$@"
         fi
         ;;
-    "x")
-        # This handles 'bun x' which should redirect to 'bunx'
-        echo ""
-        echo "⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm"
-        echo ""
-        shift
-        FNPM_BYPASS_CLI=1 exec bunx "$@"
+    "x"|"exec")
+        # npm exec / npm x / bun x download packages: audit them first.
+        # Other managers' `exec` only runs project binaries and passes through.
+        FNPM_BYPASS_CLI=1 exec {fnpm_path} intercept {package_manager} "$@"
         ;;
     "--help"|"-h"|"help")
         echo "🔄 This {package_manager} command is intercepted by FNPM"
         echo "Available commands:"
-        echo "  install, add, remove, run, list, update, cache, clean, dlx, x"
+        echo "  install, add, remove, run, list, update, cache, clean, dlx, x, exec"
         echo ""
         echo "Use 'fnpm --help' for more information"
         echo ""
@@ -347,8 +403,38 @@ case "$1" in
 esac
 "#,
             package_manager = self.package_manager,
-            fnpm_path = fnpm_path
+            fnpm_path = fnpm_path,
+            hook_version = HOOK_VERSION_MARKER,
+            run_case = self.unix_run_case(&fnpm_path),
+            deno_run_fresh = if self.is_deno() { "|\"run\"" } else { "" },
         )
+    }
+
+    fn is_deno(&self) -> bool {
+        self.package_manager == "deno"
+    }
+
+    /// `deno run` executes a file or an `npm:`/`jsr:` package, not a
+    /// package.json script, so it is audited and passed to the real deno.
+    /// Every other manager's `run` is a script and goes to `fnpm run`.
+    fn unix_run_case(&self, fnpm_path: &str) -> String {
+        if self.is_deno() {
+            format!(
+                r#"    "run")
+        FNPM_BYPASS_CLI=1 exec {fnpm_path} intercept deno "$@"
+        ;;"#
+            )
+        } else {
+            format!(
+                r#"    "run"|"r")
+        echo ""
+        echo "⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm"
+        echo ""
+        shift
+        FNPM_BYPASS_CLI=1 exec {fnpm_path} run "$@"
+        ;;"#
+            )
+        }
     }
 
     fn generate_windows_batch_script(&self) -> String {
@@ -357,6 +443,7 @@ esac
         format!(
             r#"@echo off
 REM FNPM Hook for {package_manager}
+REM {hook_version}
 REM This script intercepts {package_manager} commands and redirects them to fnpm
 
 REM Prevent infinite loops
@@ -373,6 +460,9 @@ if not exist ".fnpm\config.json" (
     if /i "%1"=="remove" goto :allow_fresh
     if /i "%1"=="rm" goto :allow_fresh
     if /i "%1"=="uninstall" goto :allow_fresh
+    if /i "%1"=="dlx" goto :intercept
+    if /i "%1"=="x" goto :intercept
+    if /i "%1"=="exec" goto :intercept
     echo ❌ No FNPM configuration found. Run 'fnpm setup' first. >&2
     exit /b 1
     :allow_fresh
@@ -387,7 +477,7 @@ if "%1"=="a" goto :add
 if "%1"=="remove" goto :remove
 if "%1"=="rm" goto :remove
 if "%1"=="uninstall" goto :remove
-if "%1"=="run" goto :run
+if "%1"=="run" goto :{run_label}
 if "%1"=="r" goto :run
 if "%1"=="list" goto :list
 if "%1"=="ls" goto :list
@@ -397,7 +487,8 @@ if "%1"=="upgrade" goto :update
 if "%1"=="cache" goto :cache
 if "%1"=="clean" goto :clean
 if "%1"=="dlx" goto :dlx
-if "%1"=="x" goto :x
+if "%1"=="x" goto :intercept
+if "%1"=="exec" goto :intercept
 if "%1"=="--help" goto :help
 if "%1"=="-h" goto :help
 if "%1"=="help" goto :help
@@ -550,23 +641,18 @@ echo.
 {fnpm_path} clean
 goto :eof
 
-:x
-shift
-echo.
-echo ⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm
-echo.
-bunx %*
-goto :eof
+:intercept
+REM Executors (dlx, npm exec, bun x, deno run npm:) are audited by fnpm,
+REM then run by the real {package_manager} with the same arguments.
+setlocal
+set FNPM_BYPASS_CLI=1
+"{fnpm_path}" intercept {package_manager} %*
+exit /b %ERRORLEVEL%
 
 :dlx
-shift
-if "%1"=="--help" goto :dlx_help
-if "%1"=="-h" goto :dlx_help
-echo.
-echo ⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm
-echo.
-{fnpm_path} dlx %*
-goto :eof
+if "%2"=="--help" goto :dlx_help
+if "%2"=="-h" goto :dlx_help
+goto :intercept
 
 :dlx_help
 echo 🔄 This {package_manager} dlx command is intercepted by FNPM
@@ -587,7 +673,7 @@ goto :eof
 :help
 echo 🔄 This {package_manager} command is intercepted by FNPM
 echo Available commands:
-echo   install, add, remove, run, list, update, cache, clean, dlx, x
+echo   install, add, remove, run, list, update, cache, clean, dlx, x, exec
 echo.
 echo Use 'fnpm --help' for more information
 echo.
@@ -595,7 +681,9 @@ echo ⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm
 goto :eof
 "#,
             package_manager = self.package_manager,
-            fnpm_path = fnpm_path
+            fnpm_path = fnpm_path,
+            hook_version = HOOK_VERSION_MARKER,
+            run_label = if self.is_deno() { "intercept" } else { "run" },
         )
     }
 
@@ -604,6 +692,7 @@ goto :eof
 
         format!(
             r#"# FNPM Hook for {package_manager}
+# {hook_version}
 # This script intercepts {package_manager} commands and redirects them to fnpm
 
 param(
@@ -619,7 +708,9 @@ if ($env:FNPM_HOOK_ACTIVE -eq "1") {{
 
 $command = $Arguments[0]
 if (-not (Test-Path ".fnpm\config.json")) {{
-    if ($command -in @("install", "i", "add", "a", "remove", "rm", "uninstall")) {{
+    if ($command -in @("dlx", "x", "exec")) {{
+        # Executors are audited with fnpm defaults, no setup needed.
+    }} elseif ($command -in @("install", "i", "add", "a", "remove", "rm", "uninstall")) {{
         Write-Warning "No .fnpm\config.json found — using fnpm defaults (ignore-scripts, min-release-age=1440m, block-exotic=on). Run 'fnpm setup' to customize."
     }} else {{
         Write-Error "❌ No FNPM configuration found. Run 'fnpm setup' first."
@@ -627,6 +718,21 @@ if (-not (Test-Path ".fnpm\config.json")) {{
     }}
 }}
 $restArgs = $Arguments[1..($Arguments.Length-1)]
+
+function Invoke-FnpmIntercept {{
+    # Audited by fnpm, then run by the real {package_manager} with the same arguments.
+    $env:FNPM_BYPASS_CLI = "1"
+    try {{
+        & "{fnpm_path}" intercept {package_manager} @Arguments
+    }} finally {{
+        Remove-Item Env:FNPM_BYPASS_CLI -ErrorAction SilentlyContinue
+    }}
+    exit $LASTEXITCODE
+}}
+
+if ({deno_run_ps}) {{
+    Invoke-FnpmIntercept
+}}
 
 switch ($command) {{
     {{ $_ -in @("install", "i") }} {{
@@ -708,22 +814,16 @@ switch ($command) {{
             Write-Host ""
             Write-Host "⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm"
         }} else {{
-            Write-Host ""
-            Write-Host "⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm"
-            Write-Host ""
-            & "{fnpm_path}" dlx @restArgs
+            Invoke-FnpmIntercept
         }}
     }}
-    "x" {{
-        Write-Host ""
-        Write-Host "⭐ Like fnpm? Give us a star: https://github.com/ideascoldigital/fnpm"
-        Write-Host ""
-        & bunx @restArgs
+    {{ $_ -in @("x", "exec") }} {{
+        Invoke-FnpmIntercept
     }}
     {{ $_ -in @("--help", "-h", "help") }} {{
         Write-Host "🔄 This {package_manager} command is intercepted by FNPM"
         Write-Host "Available commands:"
-        Write-Host "  install, add, remove, run, list, update, cache, clean, dlx, x"
+        Write-Host "  install, add, remove, run, list, update, cache, clean, dlx, x, exec"
         Write-Host ""
         Write-Host "Use 'fnpm --help' for more information"
         Write-Host ""
@@ -809,7 +909,13 @@ switch ($command) {{
 }}
 "#,
             package_manager = self.package_manager,
-            fnpm_path = fnpm_path
+            fnpm_path = fnpm_path,
+            hook_version = HOOK_VERSION_MARKER,
+            deno_run_ps = if self.is_deno() {
+                "$command -eq \"run\""
+            } else {
+                "$false"
+            },
         )
     }
 
@@ -987,4 +1093,16 @@ echo "💡 Add 'source .fnpm/setup.sh' to your shell profile for permanent activ
 
         Ok(())
     }
+}
+
+fn write_executable(path: &str, content: &str) -> Result<()> {
+    fs::write(path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
 }

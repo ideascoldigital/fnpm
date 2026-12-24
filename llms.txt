@@ -130,7 +130,7 @@ fnpm remove <package>
 
 # Scripts
 fnpm run <script>
-fnpm dlx <command>
+fnpm dlx <command>   # audited; hooks also audit npx, pnpx, bunx, dx, <pm> dlx, bun x
 
 # Diagnostics
 fnpm doctor

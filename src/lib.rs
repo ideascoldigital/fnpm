@@ -6,6 +6,7 @@ pub mod ast_analyzer;
 pub mod ast_debug;
 pub mod ast_security_analyzer;
 pub mod config;
+pub mod exec_intercept;
 pub mod mcp;
 pub mod output;
 pub mod package_manager;

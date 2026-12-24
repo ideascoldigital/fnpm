@@ -17,6 +17,7 @@ pub mod config;
 pub mod detector;
 pub mod doctor;
 pub mod drama_animation;
+pub mod exec_intercept;
 pub mod hooks;
 pub mod mcp;
 pub mod output;
@@ -1927,7 +1928,21 @@ fn execute_source() -> Result<()> {
     let hook_path = Path::new(&hook_path_str);
 
     // Create or update hooks if they don't exist or are outdated
-    if !setup_path.exists() || !hook_path.exists() || hooks_need_update(hook_path)? {
+    let executors_missing = exec_intercept::EXECUTORS
+        .iter()
+        .map(|tool| {
+            if cfg!(windows) {
+                format!("{tool}.bat")
+            } else {
+                tool.to_string()
+            }
+        })
+        .any(|file| !Path::new(".fnpm").join(file).exists());
+    if !setup_path.exists()
+        || !hook_path.exists()
+        || executors_missing
+        || hooks_need_update(hook_path)?
+    {
         // Create hooks silently (suppress output)
         let hook_manager = HookManager::new(package_manager.to_string())?;
         hook_manager.create_hooks_silent()?;
@@ -1952,10 +1967,10 @@ fn execute_source() -> Result<()> {
 fn hooks_need_update(hook_path: &std::path::Path) -> Result<bool> {
     use std::fs;
 
-    // Check if the hook file contains the dlx command
+    // Hooks from older fnpm versions lack the current version marker
+    // (e.g. no executor interception) and are regenerated.
     if let Ok(content) = fs::read_to_string(hook_path) {
-        // If the hook doesn't contain dlx support, it needs updating
-        return Ok(!content.contains("\"dlx\")"));
+        return Ok(!content.contains(hooks::HOOK_VERSION_MARKER));
     }
 
     // If we can't read the file, assume it needs updating
@@ -1975,7 +1990,7 @@ fn show_hook_status(config: &Config) -> Result<()> {
     }
 
     // Check for hook files
-    let hook_files = if cfg!(windows) {
+    let mut hook_files = if cfg!(windows) {
         vec![format!(".fnpm/{}.bat", pm), format!(".fnpm/{}.ps1", pm)]
     } else {
         vec![
@@ -1984,6 +1999,13 @@ fn show_hook_status(config: &Config) -> Result<()> {
             ".fnpm/setup.sh".to_string(),
         ]
     };
+    for tool in exec_intercept::EXECUTORS {
+        hook_files.push(if cfg!(windows) {
+            format!(".fnpm/{tool}.bat")
+        } else {
+            format!(".fnpm/{tool}")
+        });
+    }
 
     let mut hooks_exist = false;
     for file in &hook_files {
@@ -2192,6 +2214,12 @@ fn execute_bypass_mode() -> Result<()> {
         return Err(anyhow!("No command provided in bypass mode"));
     }
 
+    // Executor hooks (npx, pnpx, bunx, dx, `pnpm dlx`...) work without
+    // `fnpm setup`: they fall back to the default protections.
+    if args[1] == "intercept" {
+        return execute_intercept(&args[2..]);
+    }
+
     let config = Config::load()?;
     let pm = create_package_manager(
         config.get_package_manager(),
@@ -2255,6 +2283,7 @@ fn execute_bypass_mode() -> Result<()> {
             } else {
                 vec![]
             };
+            audit_dlx(&config, &command, &command_args)?;
             pm.execute(command, command_args)
         }
         _ => Err(anyhow!("Unsupported command: {}", args[1])),
@@ -2269,7 +2298,134 @@ fn execute_command(command: String, args: Vec<String>) -> Result<()> {
         config.get_package_manager(),
         Some(config.global_cache_path.clone()),
     )?;
+    audit_dlx(&config, &command, &args)?;
     pm.execute(command, args)
+}
+
+/// `fnpm dlx <command> <args>`: audit what the manager's executor will fetch.
+fn audit_dlx(config: &Config, command: &str, args: &[String]) -> Result<()> {
+    let configured = config.get_package_manager();
+    let (tool, tool_args) = exec_intercept::dlx_invocation(configured, command, args);
+    match exec_intercept::plan(&tool, &tool_args) {
+        Some(plan) => {
+            let manager = exec_intercept::audit_manager(&tool, configured);
+            audit_exec_plan(config, &manager, &plan)
+        }
+        None => Ok(()),
+    }
+}
+
+/// A hooked executor: `fnpm intercept <tool> <args...>` (from `.fnpm/npx`,
+/// `.fnpm/bunx`, or the `dlx`/`exec`/`x` branches of a package manager hook).
+/// Audits what the invocation will fetch, then runs the real tool with the
+/// arguments unchanged and exits with its status.
+fn execute_intercept(args: &[String]) -> Result<()> {
+    let (tool, tool_args) = args
+        .split_first()
+        .ok_or_else(|| anyhow!("intercept: no tool given"))?;
+    let yarn_classic =
+        tool == "yarn" && tool_args.first().map(String::as_str) == Some("dlx") && is_yarn_classic();
+    let (tool, tool_args) = exec_intercept::resolve_dlx(tool, tool_args, yarn_classic);
+    let (tool, tool_args) = (tool.as_str(), tool_args.as_slice());
+    let real = exec_intercept::find_real_binary(tool)?;
+
+    // FNPM_HOOK_ACTIVE: fnpm itself started this executor (`fnpm dlx`)
+    // and has already audited it.
+    let already_audited = std::env::var("FNPM_HOOK_ACTIVE").is_ok_and(|v| v == "1");
+    if !already_audited {
+        if let Some(plan) = exec_intercept::plan(tool, tool_args) {
+            let config = Config::load_or_default();
+            let manager = exec_intercept::audit_manager(tool, config.get_package_manager());
+            audit_exec_plan(&config, &manager, &plan)?;
+        }
+    }
+
+    // The real tool needs no FNPM_HOOK_ACTIVE: it is found by absolute path,
+    // and package managers it starts in turn (`shadcn` running `pnpm add`)
+    // must still go through their hooks instead of failing on recursion.
+    let mut cmd = Command::new(&real);
+    cmd.args(tool_args).env_remove("FNPM_BYPASS_CLI");
+    run_replacing_process(cmd)
+}
+
+/// Yarn 1 has no `dlx`; fnpm runs `npx` for it instead.
+fn is_yarn_classic() -> bool {
+    exec_intercept::find_real_binary("yarn")
+        .ok()
+        .and_then(|yarn| Command::new(yarn).arg("--version").output().ok())
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .starts_with("1.")
+        })
+        .unwrap_or(false)
+}
+
+/// Hand the terminal to `cmd`: exec on Unix (signals and exit status go
+/// straight to the caller), wait-and-exit elsewhere.
+fn run_replacing_process(mut cmd: Command) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        Err(anyhow!("failed to run {:?}: {err}", cmd.get_program()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status()?;
+        std::process::exit(status.code().unwrap_or(output::EXIT_ERROR));
+    }
+}
+
+/// Audit the packages an executor will fetch, with the same policy as
+/// `fnpm add`: release age, source scan, risk threshold. `manager` runs the
+/// sandbox install.
+fn audit_exec_plan(config: &Config, manager: &str, plan: &exec_intercept::ExecPlan) -> Result<()> {
+    if !config.is_security_audit_enabled() {
+        return Ok(());
+    }
+
+    if !plan.remote.is_empty() {
+        let specs = plan.remote.join(", ");
+        if config.is_block_exotic_subdeps() {
+            return Err(output::blocked(format!(
+                "refusing to run {specs}: git, URL and tarball packages cannot be audited (block_exotic_subdeps). Publish or pin it to the registry, or disable the protection in .fnpm/config.json."
+            )));
+        }
+        output::warn(format!(
+            "{specs} is not from the registry and was not audited"
+        ));
+    }
+    for spec in &plan.jsr {
+        output::warn(format!("{spec} comes from JSR and was not audited by fnpm"));
+    }
+
+    let root = exec_intercept::project_root(&std::env::current_dir()?);
+    let packages: Vec<String> = plan
+        .packages
+        .iter()
+        .filter(|spec| !(plan.prefers_local && exec_intercept::is_installed_locally(spec, &root)))
+        .cloned()
+        .collect();
+    if packages.is_empty() {
+        return Ok(());
+    }
+
+    package_manager::check_executor_release_age(config, &packages)?;
+
+    // No release-age args for the sandbox: the executor resolves the newest
+    // matching version, so that is the one to audit (and the age check above
+    // already refused it if it is too new).
+    let scanner = SecurityScanner::new(manager.to_string())?;
+    let mut audits = Vec::new();
+    audit_before_install(
+        config,
+        &packages,
+        &AddOptions::default(),
+        output::is_interactive(),
+        &scanner,
+        &mut audits,
+    )
 }
 
 /// Check the latest version of FNPM from GitHub releases

@@ -159,6 +159,20 @@ pub fn release_age_args(config: &Config, manager: &str, binary: &str) -> Option<
     release_age::native_release_age_args(manager, version.as_ref(), min_age, Utc::now())
 }
 
+/// Check `minimum_release_age` for packages an executor (npx, bunx...) is
+/// about to fetch. Executors take no release-age flags, so each requested
+/// spec is resolved here the way the executor will resolve it.
+pub fn check_executor_release_age(config: &Config, packages: &[String]) -> Result<()> {
+    if !config.is_security_audit_enabled() {
+        return Ok(());
+    }
+    let min_age = config.get_minimum_release_age_minutes();
+    if min_age == 0 {
+        return Ok(());
+    }
+    check_requested_packages(packages, min_age, false)
+}
+
 fn no_native_age_reason(manager: &str) -> &'static str {
     match manager {
         "pnpm" => "transitive dependencies are not filtered by age (needs pnpm >= 10.16)",
