@@ -442,31 +442,30 @@ pub fn generate_port_and_adapter(
     let is_ts = project_root.join("tsconfig.json").exists();
     let dir = dir_name(package_name);
     let out_dir = project_root.join(adapter_dir).join(&dir);
-    fs::create_dir_all(&out_dir)?;
 
     let port_name = format!("{}Port", pascal_case(package_name));
     let adapter_name = format!("{}Adapter", camel_case(package_name));
     let port_module = format!("{dir}.port");
 
-    let write_new = |path: &Path, contents: String| -> Result<()> {
-        if path.exists() {
-            return Err(anyhow!(
-                "{} already exists — refusing to overwrite. Delete it first to regenerate.",
-                path.display()
-            ));
+    let layer = if is_ts {
+        GeneratedLayer {
+            port_path: Some(out_dir.join(format!("{port_module}.ts"))),
+            adapter_path: out_dir.join(format!("{dir}.adapter.ts")),
+            index_path: out_dir.join("index.ts"),
         }
-        fs::write(path, contents)?;
-        Ok(())
+    } else {
+        GeneratedLayer {
+            port_path: None,
+            adapter_path: out_dir.join(format!("{dir}.adapter.js")),
+            index_path: out_dir.join("index.js"),
+        }
     };
 
-    if is_ts {
-        let port_path = out_dir.join(format!("{port_module}.ts"));
-        let adapter_path = out_dir.join(format!("{dir}.adapter.ts"));
-        let index_path = out_dir.join("index.ts");
-
-        write_new(&port_path, port_contents(package_name, &port_name, report))?;
-        write_new(
-            &adapter_path,
+    let mut files: Vec<(&Path, String)> = Vec::new();
+    if let Some(port_path) = &layer.port_path {
+        files.push((port_path, port_contents(package_name, &port_name, report)));
+        files.push((
+            &layer.adapter_path,
             adapter_contents_ts(
                 package_name,
                 &port_name,
@@ -474,38 +473,60 @@ pub fn generate_port_and_adapter(
                 &port_module,
                 report,
             ),
-        )?;
-        write_new(
-            &index_path,
+        ));
+        files.push((
+            &layer.index_path,
             format!(
                 "export type {{ {port_name} }} from './{port_module}.js';\nexport {{ {adapter_name} }} from './{dir}.adapter.js';\n"
             ),
-        )?;
-
-        Ok(GeneratedLayer {
-            port_path: Some(port_path),
-            adapter_path,
-            index_path,
-        })
+        ));
     } else {
-        let adapter_path = out_dir.join(format!("{dir}.adapter.js"));
-        let index_path = out_dir.join("index.js");
-
-        write_new(
-            &adapter_path,
+        files.push((
+            &layer.adapter_path,
             adapter_contents_js(package_name, &adapter_name, report),
-        )?;
-        write_new(
-            &index_path,
+        ));
+        files.push((
+            &layer.index_path,
             format!("export {{ {adapter_name} }} from './{dir}.adapter.js';\n"),
-        )?;
-
-        Ok(GeneratedLayer {
-            port_path: None,
-            adapter_path,
-            index_path,
-        })
+        ));
     }
+
+    write_all_new(&out_dir, &files)?;
+    Ok(layer)
+}
+
+/// Write every file of a layer, or none of them. Existing files are never
+/// overwritten: they are all reported up front, before anything is written,
+/// so a refusal leaves the project as it was. A write that fails part way
+/// removes the files this call already created.
+fn write_all_new(out_dir: &Path, files: &[(&Path, String)]) -> Result<()> {
+    let existing: Vec<String> = files
+        .iter()
+        .filter(|(path, _)| path.exists())
+        .map(|(path, _)| path.display().to_string())
+        .collect();
+    if !existing.is_empty() {
+        return Err(anyhow!(
+            "{} already exist{} — refusing to overwrite, nothing was written. \
+             Delete {} first to regenerate (an index from `fnpm add --adapter` lives at the same path).",
+            existing.join(", "),
+            if existing.len() == 1 { "s" } else { "" },
+            if existing.len() == 1 { "it" } else { "them" },
+        ));
+    }
+
+    fs::create_dir_all(out_dir)?;
+    let mut written: Vec<&Path> = Vec::new();
+    for (path, contents) in files {
+        if let Err(e) = fs::write(path, contents) {
+            for done in &written {
+                let _ = fs::remove_file(done);
+            }
+            return Err(anyhow!("could not write {}: {e}", path.display()));
+        }
+        written.push(path);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -727,6 +748,74 @@ mod tests {
         let result = generate_port_and_adapter(temp.path(), "src/adapters", "axios", &report);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("already exists"));
+    }
+
+    #[test]
+    fn test_existing_index_writes_nothing() {
+        // `fnpm add --adapter` leaves a barrel at the same index path.
+        let temp = TempDir::new().unwrap();
+        fs::write(temp.path().join("tsconfig.json"), "{}").unwrap();
+        write_source(
+            temp.path(),
+            "src/api.ts",
+            "import axios from 'axios';\naxios.get('/x');\n",
+        );
+        write_source(
+            temp.path(),
+            "src/adapters/axios/index.ts",
+            "export * from 'axios';\n",
+        );
+
+        let report = scan_usage(temp.path(), "src/adapters", "axios").unwrap();
+        let err = generate_port_and_adapter(temp.path(), "src/adapters", "axios", &report)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("index.ts"), "{err}");
+        assert!(err.contains("nothing was written"), "{err}");
+
+        let dir = temp.path().join("src/adapters/axios");
+        assert!(!dir.join("axios.port.ts").exists());
+        assert!(!dir.join("axios.adapter.ts").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("index.ts")).unwrap(),
+            "export * from 'axios';\n"
+        );
+    }
+
+    #[test]
+    fn test_refusal_lists_every_existing_file() {
+        let temp = TempDir::new().unwrap();
+        write_source(
+            temp.path(),
+            "src/api.js",
+            "import axios from 'axios';\naxios.get('/x');\n",
+        );
+        write_source(temp.path(), "src/adapters/axios/axios.adapter.js", "// a\n");
+        write_source(temp.path(), "src/adapters/axios/index.js", "// b\n");
+
+        let report = scan_usage(temp.path(), "src/adapters", "axios").unwrap();
+        let err = generate_port_and_adapter(temp.path(), "src/adapters", "axios", &report)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("axios.adapter.js") && err.contains("index.js"),
+            "{err}"
+        );
+        assert!(err.contains("already exist "), "{err}");
+    }
+
+    #[test]
+    fn test_js_layer_writes_adapter_and_index() {
+        let temp = TempDir::new().unwrap();
+        write_source(
+            temp.path(),
+            "src/api.js",
+            "import axios from 'axios';\naxios.get('/x');\n",
+        );
+        let report = scan_usage(temp.path(), "src/adapters", "axios").unwrap();
+        generate_port_and_adapter(temp.path(), "src/adapters", "axios", &report).unwrap();
+        let dir = temp.path().join("src/adapters/axios");
+        assert!(dir.join("axios.adapter.js").exists() && dir.join("index.js").exists());
     }
 
     #[test]
