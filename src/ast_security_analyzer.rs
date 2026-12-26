@@ -50,6 +50,12 @@ fn is_child_process_specifier(specifier: &str) -> bool {
     CHILD_PROCESS_MODULES.contains(&specifier)
 }
 
+/// A module specifier from the AST. `None` means it holds a lone surrogate,
+/// which no real module name does.
+fn is_child_process_source(specifier: Option<&str>) -> bool {
+    specifier.is_some_and(is_child_process_specifier)
+}
+
 fn is_command_method(name: &str) -> bool {
     name == UNKNOWN_METHOD || COMMAND_METHODS.contains(&name)
 }
@@ -127,8 +133,13 @@ enum PropertyName {
 /// (`'a'`, `` `a` ``, `'child' + '_process'`).
 fn const_string(expr: &Expression<'_>) -> Option<String> {
     match expr.get_inner_expression() {
-        Expression::StringLiteral(lit) => Some(lit.value.as_str().to_string()),
-        Expression::TemplateLiteral(tpl) => tpl.single_quasi().map(|s| s.as_str().to_string()),
+        // `None` when the string holds a lone surrogate: then it cannot name a
+        // module, and treating it as non-constant is the conservative reading.
+        Expression::StringLiteral(lit) => lit.value.as_str().map(str::to_string),
+        Expression::TemplateLiteral(tpl) => tpl
+            .single_quasi()
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
         Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
             let mut left = const_string(&bin.left)?;
             left.push_str(&const_string(&bin.right)?);
@@ -375,7 +386,7 @@ impl BindingCollector {
                     let method = prop
                         .key
                         .static_name()
-                        .map(|name| name.to_string())
+                        .and_then(|name| name.as_str().map(str::to_string))
                         .unwrap_or_else(|| UNKNOWN_METHOD.to_string());
                     self.bind_pattern(&prop.value, Origin::ChildProcessMethod(method));
                 }
@@ -426,7 +437,7 @@ impl<'a> Visit<'a> for BindingCollector {
     }
 
     fn visit_import_declaration(&mut self, decl: &ImportDeclaration<'a>) {
-        if !decl.import_kind.is_type() && is_child_process_specifier(decl.source.value.as_str()) {
+        if !decl.import_kind.is_type() && is_child_process_source(decl.source.value.as_str()) {
             self.loads_command_module = true;
             for specifier in decl.specifiers.iter().flatten() {
                 match specifier {
@@ -459,8 +470,7 @@ impl<'a> Visit<'a> for BindingCollector {
     // TypeScript: import cp = require('child_process')
     fn visit_ts_import_equals_declaration(&mut self, decl: &TSImportEqualsDeclaration<'a>) {
         if let TSModuleReference::ExternalModuleReference(ext) = &decl.module_reference {
-            if !decl.import_kind.is_type()
-                && is_child_process_specifier(ext.expression.value.as_str())
+            if !decl.import_kind.is_type() && is_child_process_source(ext.expression.value.as_str())
             {
                 self.loads_command_module = true;
                 self.bind(decl.id.name.as_str(), VarKind::ChildProcess);
@@ -726,25 +736,23 @@ impl<'a> Visit<'a> for SecurityVisitor<'a> {
 
     // Static ESM imports of child_process
     fn visit_import_declaration(&mut self, decl: &ImportDeclaration<'a>) {
-        if !decl.import_kind.is_type() && is_child_process_specifier(decl.source.value.as_str()) {
+        if !decl.import_kind.is_type() && is_child_process_source(decl.source.value.as_str()) {
             self.report_child_process_import(decl.span);
         }
         walk::walk_import_declaration(self, decl);
     }
 
     // Re-exports: export { exec } from 'child_process'
-    fn visit_export_named_declaration(&mut self, decl: &ExportNamedDeclaration<'a>) {
-        if let Some(source) = &decl.source {
-            if !decl.export_kind.is_type() && is_child_process_specifier(source.value.as_str()) {
-                self.report_child_process_import(decl.span);
-            }
+    fn visit_export_from_declaration(&mut self, decl: &ExportFromDeclaration<'a>) {
+        if !decl.export_kind.is_type() && is_child_process_source(decl.source.value.as_str()) {
+            self.report_child_process_import(decl.span);
         }
-        walk::walk_export_named_declaration(self, decl);
+        walk::walk_export_from_declaration(self, decl);
     }
 
     // Re-exports: export * from 'child_process'
     fn visit_export_all_declaration(&mut self, decl: &ExportAllDeclaration<'a>) {
-        if !decl.export_kind.is_type() && is_child_process_specifier(decl.source.value.as_str()) {
+        if !decl.export_kind.is_type() && is_child_process_source(decl.source.value.as_str()) {
             self.report_child_process_import(decl.span);
         }
         walk::walk_export_all_declaration(self, decl);
@@ -753,8 +761,7 @@ impl<'a> Visit<'a> for SecurityVisitor<'a> {
     // TypeScript: import cp = require('child_process')
     fn visit_ts_import_equals_declaration(&mut self, decl: &TSImportEqualsDeclaration<'a>) {
         if let TSModuleReference::ExternalModuleReference(ext) = &decl.module_reference {
-            if !decl.import_kind.is_type()
-                && is_child_process_specifier(ext.expression.value.as_str())
+            if !decl.import_kind.is_type() && is_child_process_source(ext.expression.value.as_str())
             {
                 self.report_child_process_import(decl.span);
             }
@@ -885,7 +892,7 @@ pub fn analyze_source(source_text: &str, filepath: String) -> AstAnalysis {
     let ParserReturn {
         program,
         diagnostics,
-        panicked,
+        fatal_error,
         ..
     } = Parser::new(&allocator, source_text, source_type)
         .with_options(options)
@@ -907,12 +914,12 @@ pub fn analyze_source(source_text: &str, filepath: String) -> AstAnalysis {
 
     let parse = match first_error {
         None => ParseStatus::Clean,
-        Some(err) if panicked => ParseStatus::Failed(err),
+        Some(err) if fatal_error => ParseStatus::Failed(err),
         Some(err) => ParseStatus::Recovered(err),
     };
 
     let mut visitor = SecurityVisitor::new(filepath, source_text);
-    if !panicked {
+    if !fatal_error {
         visitor.analyze(&program);
     }
 
@@ -1515,6 +1522,39 @@ mod tests {
         assert_no_findings(
             "import type { ExecOptions } from 'child_process';\nlet o: ExecOptions;",
             "test.ts",
+        );
+    }
+
+    #[test]
+    fn re_exports_of_child_process_are_reported() {
+        for code in [
+            "export { exec } from 'child_process';",
+            "export { spawn as run } from 'node:child_process';",
+            "export * from 'child_process';",
+            "export * as cp from 'child_process';",
+        ] {
+            assert_eq!(
+                count_type(&issues_of(code, "test.mjs"), "child_process_import"),
+                1,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_and_type_only_exports_are_not_child_process_imports() {
+        assert_no_findings("const a = 1;\nexport { a };", "test.mjs");
+        assert_no_findings(
+            "export type { ExecOptions } from 'child_process';",
+            "test.ts",
+        );
+    }
+
+    #[test]
+    fn lone_surrogate_specifier_is_not_child_process() {
+        assert_no_findings(
+            "import x from 'child_process\\uD800';\nx.run();",
+            "test.mjs",
         );
     }
 
