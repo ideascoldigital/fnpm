@@ -1617,9 +1617,15 @@ fn execute_adapt(package_spec: &str, ai_requested: bool) -> Result<()> {
     result.map(|_| ())
 }
 
-/// A path under the project root as the user would type it (`src/x.ts`).
+/// A path under the project root for the JSON document: relative, with `/`
+/// separators on every platform (`src/x.ts`, also on Windows).
 fn project_relative(path: &Path) -> String {
-    path.strip_prefix(".").unwrap_or(path).display().to_string()
+    path.strip_prefix(".")
+        .unwrap_or(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn adapt_layer(package_spec: &str, ai_requested: bool) -> Result<serde_json::Value> {
@@ -3019,6 +3025,13 @@ mod agent_mode_tests {
 #[cfg(test)]
 mod audit_view_tests {
     use super::*;
+
+    #[test]
+    fn project_relative_uses_forward_slashes() {
+        let path = Path::new(".").join("src").join("adapters").join("index.ts");
+        assert_eq!(project_relative(&path), "src/adapters/index.ts");
+        assert_eq!(project_relative(Path::new("src")), "src");
+    }
 
     fn audit(name: &str, version: &str, risk: RiskLevel) -> PackageAudit {
         PackageAudit {
