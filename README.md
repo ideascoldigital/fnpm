@@ -218,6 +218,19 @@ In Claude Code, the `fnpm` plugin bundles the MCP server, a skill for the audit 
 
 **[Agent & automation guide →](docs/AGENTS.md)** · **[MCP server →](docs/MCP.md)** · **[Claude Code plugin →](docs/CLAUDE_CODE.md)**
 
+## 🗂️ Monorepos
+
+fnpm runs scripts across a monorepo in dependency order, reading only what the repo already declares (`pnpm-workspace.yaml`, `workspaces` in `package.json`, `workspace` in `deno.json`). Nothing to install in the repo, no config, no generated code: upgrading is replacing the binary.
+
+```bash
+fnpm graph                       # packages, workspace dependencies, build order
+fnpm run build -r                # every package, dependencies first, in parallel
+fnpm run test --filter web...    # web and what it depends on (pnpm selector syntax)
+fnpm run build -r --dry-run      # the plan, without running it
+```
+
+**[Monorepo guide →](docs/MONOREPO.md)**
+
 ## 📋 Available Commands
 
 | Command | Description |
@@ -232,6 +245,8 @@ In Claude Code, the `fnpm` plugin bundles the MCP server, a skill for the audit 
 | `fnpm remove <pkg>` | Remove package |
 | `fnpm adapt <pkg> [--ai]` | Generate anti-corruption layer (port + adapter); `--ai` adds local Ollama review |
 | `fnpm run <script>` | Run package script |
+| `fnpm run <script> -r` / `--filter <sel>` | Run it across a monorepo, dependencies first (`--parallel`, `--concurrency`, `--dry-run`) |
+| `fnpm graph` | Show workspace packages, dependencies and build order |
 | `fnpm dlx <cmd>` | Execute command (like npx), audited first. Hooks also audit `npx`, `pnpx`, `bunx`, `dx`, `pnpm dlx`, `yarn dlx`, `bun x` |
 | `fnpm doctor` | Run diagnostics + drama score detection |
 | `fnpm doctor --fix [--keep <pm>]` | Remove conflicting lockfiles, keep one |
@@ -263,6 +278,8 @@ src/
 ├── doctor.rs            # System diagnostics
 ├── hooks.rs             # Hook system
 ├── security.rs          # Security scanner
+├── workspace.rs         # Monorepo workspace graph and --filter selectors
+├── task_runner.rs       # Runs a script across workspace packages in order
 ├── package_manager.rs   # Package manager trait
 └── package_managers/    # npm, yarn, pnpm, bun, deno implementations
 ```

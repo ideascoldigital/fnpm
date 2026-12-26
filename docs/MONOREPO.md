@@ -1,0 +1,172 @@
+# Monorepos
+
+fnpm runs a script across the packages of a monorepo in dependency order,
+with nothing added to the repository: no devDependency, no config file, no
+generated code. It reads the workspace layout the repository already declares
+and runs each package's own scripts with the project's own package manager.
+Upgrading is replacing the fnpm binary; removing fnpm leaves the repository
+working exactly as before (`pnpm -r run build` still does the same job).
+
+```bash
+fnpm graph                       # packages, their workspace dependencies, build order
+fnpm run build -r                # build every package, dependencies first
+fnpm run test --filter web...    # web and everything it depends on
+fnpm run lint -r --parallel      # no ordering, everything at once
+fnpm run build -r --dry-run      # print the plan, run nothing
+```
+
+None of these need `fnpm setup`.
+
+## Where the workspace comes from
+
+fnpm walks up from the current directory to the first directory that declares
+members, so the commands work from inside any package:
+
+| File | Field | Package manager |
+|------|-------|-----------------|
+| `pnpm-workspace.yaml` | `packages` | pnpm |
+| `package.json` | `workspaces` (array, or yarn's `{ "packages": [...] }`) | npm, yarn, bun |
+| `deno.json` | `workspace` (array, or `{ "members": [...] }`) | deno |
+
+Patterns support `*`, `**`, `?`, `{a,b}` and `!` exclusions. Wildcards never
+enter `node_modules` or hidden directories. A matched directory is a member
+when it has a `package.json` (or, for deno, a `deno.json`). Members are
+identified by `name`; two members with the same name are an error.
+
+Tasks are the member's `scripts` (and deno `tasks`). An edge A → B means B is a
+workspace package named in A's `dependencies`, `devDependencies`,
+`peerDependencies` or `optionalDependencies`, whatever the specifier
+(`workspace:*`, a range, `*`), except `npm:` aliases, which install from the
+registry.
+
+The package manager that runs the scripts is, in order: `package_manager` in
+the root `.fnpm/config.json`, the root `package.json` `packageManager` field,
+the root lockfile, then the kind of workspace file (npm by default). Each task
+runs `<pm> run <script>` (`deno task <script>`) in the package's directory.
+
+## `fnpm run -r` / `--filter`
+
+`-r` (`--recursive`, `--all`) selects every member; `--filter` (`-F`) selects
+some, with pnpm's syntax, and implies `-r`. Repeat it to combine selectors:
+
+| Selector | Selects |
+|----------|---------|
+| `web`, `@acme/*` | packages by name (globs allowed) |
+| `./apps`, `./apps/*`, `{packages/ui}`, `.` | packages in or under a directory, relative to the current directory |
+| `web...` | `web` and everything it depends on |
+| `...ui` | `ui` and everything that depends on it |
+| `web^...` / `...^ui` | the same without the package itself |
+| `!docs` | removes what it matches (alone: everything except it) |
+
+A selector that matches nothing is an error, so a typo does not silently run
+nothing.
+
+**Order.** A task waits for the same script in every package it depends on,
+directly or through packages that do not define the script (`web → ui → utils`
+with no `build` in `ui`: `web` still waits for `utils`). Only selected packages
+are awaited: `--filter web` builds `web` alone; `--filter web...` builds its
+dependencies first. A dependency cycle is an error; `--parallel` ignores the
+order (useful for `lint` or `test`).
+
+**Concurrency.** Independent tasks run at the same time, up to `--concurrency`
+(default: the number of CPUs). Their output is relayed line by line, prefixed
+with the package name. `--concurrency 1` runs one task at a time with the
+terminal attached, so colours, progress bars and prompts behave as when the
+script is run by hand.
+
+**Failures.** After a failure no new task starts (running ones finish) and the
+tasks that depend on it are skipped; `--no-bail` keeps starting independent
+tasks. The command exits `1` when any task failed and prints a summary.
+
+Packages that do not define the script are listed as skipped; when no selected
+package defines it, the command fails. `fnpm run -r` without a script lists the
+scripts of every selected package.
+
+## JSON (`--json`)
+
+`fnpm graph --json`:
+
+```json
+{
+  "schema": "fnpm/v1",
+  "command": "graph",
+  "ok": true,
+  "root": "/repo",
+  "source": "pnpm-workspace",
+  "package_manager": "pnpm",
+  "packages": [
+    {
+      "name": "@acme/ui",
+      "version": "1.0.0",
+      "path": "packages/ui",
+      "scripts": { "build": "tsc" },
+      "dependencies": ["@acme/utils"],
+      "dependents": ["web"]
+    }
+  ],
+  "order": ["@acme/utils", "@acme/ui", "web"],
+  "warnings": []
+}
+```
+
+`order` is empty when the graph has a cycle (named in `warnings`). `source` is
+`pnpm-workspace`, `package-json` or `deno-json`.
+
+`fnpm run build -r --json` (scripts' output goes to stderr, prefixed):
+
+```json
+{
+  "schema": "fnpm/v1",
+  "command": "run",
+  "ok": false,
+  "script": "build",
+  "root": "/repo",
+  "package_manager": "pnpm",
+  "concurrency": 8,
+  "dry_run": false,
+  "tasks": [
+    { "package": "@acme/ui", "path": "packages/ui", "command": "tsc", "depends_on": [],
+      "status": "failed", "exit_code": 2, "duration_ms": 1830, "error": "exited with code 2" },
+    { "package": "web", "path": "apps/web", "command": "vite build", "depends_on": ["@acme/ui"],
+      "status": "skipped", "duration_ms": 0, "error": "a task it depends on did not succeed" }
+  ],
+  "missing_script": ["docs"],
+  "summary": { "total": 2, "success": 0, "failed": 1, "skipped": 1 },
+  "duration_ms": 1852,
+  "warnings": []
+}
+```
+
+`status` is `success`, `failed`, `skipped`, or `planned` with `--dry-run`.
+Tasks are listed in the order they were planned (dependencies first).
+
+## Design rules
+
+These keep monorepo support upgradable; new features follow them too:
+
+- **Read, never write.** fnpm does not add files to the repository to make the
+  graph or the runner work. Anything configurable later (cache inputs and
+  outputs) will be optional data in `.fnpm/config.json` or the root
+  `package.json`, versioned and tolerant of unknown keys.
+- **Scripts stay the source of truth.** fnpm runs `<pm> run <script>`; there
+  are no executors or plugins, so the repository never depends on fnpm.
+- **Same answer as the package manager.** Selectors follow pnpm's syntax and
+  the order follows the dependency graph the package manager links.
+
+## Roadmap
+
+1. ~~Workspace graph and topological runner~~ (this page)
+2. `--affected --base <ref>`: packages changed since a git ref, plus their
+   dependents
+3. Local task cache: hash of the package's tracked files, its dependencies'
+   hashes, the lockfile and the command; replay outputs and logs on a hit
+4. Remote cache over HTTP
+5. Supply-chain audit per workspace package (`fnpm scan` across the monorepo)
+
+## Known limits
+
+- Deno members are read from `deno.json` only (not `deno.jsonc`), and edges come
+  from `package.json` dependencies only (not deno `imports`).
+- Members outside the root (`../shared`) are ignored.
+- An edge is created by name; a range the workspace version does not satisfy
+  (which the package manager would install from the registry) still counts.

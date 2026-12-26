@@ -26,7 +26,10 @@ pub mod package_managers;
 pub mod release_age;
 pub mod report;
 pub mod security;
+pub mod task_runner;
 pub mod ui;
+pub mod workspace;
+mod workspace_cli;
 use config::Config;
 use detector::{cleanup_environment, detect_project_state};
 use doctor::run_doctor;
@@ -147,7 +150,35 @@ fn run_command(command: Commands) -> Result<()> {
         Commands::Adapt { package, ai } => execute_adapt(&package, ai)?,
         Commands::Remove { package } => execute_remove(package)?,
         Commands::Cache => execute_cache()?,
-        Commands::Run { script } => execute_run(script)?,
+        Commands::Run {
+            script,
+            recursive,
+            filter,
+            concurrency,
+            parallel,
+            no_bail,
+            dry_run,
+        } => {
+            if recursive || !filter.is_empty() {
+                workspace_cli::run(
+                    script,
+                    workspace_cli::RunArgs {
+                        filter,
+                        concurrency,
+                        parallel,
+                        bail: !no_bail,
+                        dry_run,
+                    },
+                )?
+            } else if parallel || no_bail || dry_run || concurrency.is_some() {
+                return Err(anyhow!(
+                    "--concurrency, --parallel, --no-bail and --dry-run need --recursive or --filter"
+                ));
+            } else {
+                execute_run(script)?
+            }
+        }
+        Commands::Graph { filter } => workspace_cli::graph(filter)?,
         Commands::List { package } => execute_list(package)?,
         Commands::Update { package } => execute_update(package)?,
         Commands::Clean => execute_clean()?,
@@ -220,7 +251,12 @@ fn show_custom_help() {
     println!(
         "{} {}",
         "  run".bright_cyan().bold(),
-        "Run a script from package.json or list available scripts".bright_white()
+        "Run a script; -r/--filter runs it across a monorepo in dependency order".bright_white()
+    );
+    println!(
+        "{} {}",
+        "  graph".bright_cyan().bold(),
+        "Show the monorepo's workspace packages and build order".bright_white()
     );
     println!(
         "{} {}",
@@ -483,6 +519,52 @@ enum Commands {
     Run {
         #[arg(help = "Script name to run. If not provided, lists all available scripts")]
         script: Option<String>,
+        #[arg(
+            short = 'r',
+            long = "recursive",
+            visible_alias = "all",
+            help = "Run the script in every workspace package, dependencies first"
+        )]
+        recursive: bool,
+        #[arg(
+            short = 'F',
+            long = "filter",
+            value_name = "SELECTOR",
+            help = "Workspace packages to run in (pnpm syntax: name, @scope/*, ./dir, name..., ...name, !name); repeatable"
+        )]
+        filter: Vec<String>,
+        #[arg(
+            long,
+            value_name = "N",
+            help = "Tasks to run at the same time (default: number of CPUs; 1 keeps the terminal)"
+        )]
+        concurrency: Option<usize>,
+        #[arg(
+            long,
+            help = "Ignore the dependency order and start every task at once"
+        )]
+        parallel: bool,
+        #[arg(
+            long = "no-bail",
+            help = "Keep running independent tasks after a failure"
+        )]
+        no_bail: bool,
+        #[arg(long = "dry-run", help = "Print the plan without running anything")]
+        dry_run: bool,
+    },
+    /// Show the workspace packages and how they depend on each other
+    #[command(
+        about = "Show the monorepo's workspace packages, their dependencies and the build order",
+        name = "graph"
+    )]
+    Graph {
+        #[arg(
+            short = 'F',
+            long = "filter",
+            value_name = "SELECTOR",
+            help = "Only these packages (same syntax as fnpm run --filter); repeatable"
+        )]
+        filter: Vec<String>,
     },
     /// List installed packages
     #[command(about = "List installed packages", name = "list", alias = "ls")]
