@@ -5,14 +5,10 @@ use std::fs;
 use tempfile::TempDir;
 
 fn get_fnpm_command() -> Command {
-    let exe_path = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("fnpm");
-    let mut cmd = Command::new(exe_path);
+    // Cargo sets CARGO_BIN_EXE_<name> for integration tests. Guessing the path
+    // from current_exe() breaks with cargo's newer build-dir layout, where test
+    // binaries no longer live in target/<profile>/deps.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fnpm"));
     cmd.env("FNPM_TEST_MODE", "1");
     cmd
 }

@@ -28,7 +28,13 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 |------|---------|
 | `src/main.rs` | CLI entry point and command routing |
 | `src/lib.rs` | Library root, re-exports modules |
-| `src/config.rs` | Configuration management (`.fnpm/config.json`) |
+| `src/config.rs` | Configuration management (`.fnpm/config.json`, incl. `allow` exceptions) |
+| `src/output.rs` | `--json` / `--yes` modes, `say!` macro, `Blocked` error and exit codes |
+| `src/report.rs` | `fnpm/v1` JSON report and the `--max-risk` policy |
+| `src/release_age.rs` | `minimum_release_age`: native PM flags + npm range resolution |
+| `src/mcp.rs` | `fnpm mcp`: stdio MCP server; tools run `fnpm … --json --yes` as child processes |
+| `src/agent_hook.rs` | `fnpm hook claude-code` (hidden): Claude Code PreToolUse hook; shell-command classifier that denies direct PM installs |
+| `plugins/fnpm/` | Claude Code plugin (MCP server, `fnpm` skill, hook); marketplace in `.claude-plugin/marketplace.json` |
 | `src/security.rs` | Security scanner: install scripts, source code analysis, behavioral chains |
 | `src/ast_security_analyzer.rs` | AST-based JavaScript analysis using `oxc` (symbol table, variable tracking) |
 | `src/adapt.rs` | `fnpm adapt`: AST usage scan → anti-corruption layer (port + adapter) generation |
@@ -44,17 +50,29 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 Three-layer protection runs **before** package installation:
 
 1. **Install scripts** — scans `preinstall`, `install`, `postinstall` for suspicious commands
-2. **Source code** — AST analysis (primary) with regex fallback for unparseable files
+2. **Source code** — AST analysis (`analyze_source` returns findings plus a `ParseStatus`). Files `oxc` cannot fully parse go through the line-based fallback (`regex_findings` in `src/security.rs`) and get an `Info` `unparseable_source` finding: the whole fallback when the parser gives up, and only the AST-equivalent rules on lines the AST did not report when it recovered (a recovered tree can lack code). See `docs/AGENTS.md`, Known limits
 3. **Transitive dependencies** — recursive scanning of the dependency tree
 
 ### AST Security Analyzer
 
-The `SecurityVisitor` in `src/ast_security_analyzer.rs` uses a **symbol table** (`tracked_vars: HashMap<String, VarKind>`) to track variable types:
+The `SecurityVisitor` in `src/ast_security_analyzer.rs` builds a **symbol table** (`tracked_vars: HashMap<String, VarKind>`) in a first pass over the whole file, so declaration order does not matter. A binding can only be upgraded to a riskier kind, never downgraded (the table ignores scopes):
 
-- `VarKind::Regex` — variables assigned to `/pattern/`, `new RegExp(...)`, `RegExp(...)`, or `RegExp.prototype`
-- `VarKind::ChildProcess` — variables assigned to `require('child_process')` including destructured imports
+- `VarKind::Regex` — `/pattern/`, `new RegExp(...)`, `RegExp(...)`, `RegExp.prototype`
+- `VarKind::ChildProcess` — the `child_process` module: `require('child_process')` / `node:` / `__require` / `createRequire(...)(...)`, ESM default or namespace imports, `await import()`
+- `VarKind::ChildProcessMethod(name)` — a function taken from it: `const { exec } = require(...)`, `import { exec } from ...`
+- `VarKind::Require` — a `require`-like function (`createRequire(...)`, aliases of `require`)
+- `VarKind::DynamicModule` — a module loaded with a computed specifier (`require(name)`)
 
-This allows accurate differentiation between `regex.exec()` (safe) and `child_process.exec()` (dangerous) without relying on variable name heuristics alone.
+`exec`/`execSync`/`execFile`/`execFileSync`/`spawn`/`spawnSync`/`fork` are reported as `command_execution` only when the callee resolves to `child_process`; `regex.exec()` and other unknown receivers are not (in files that load `child_process`, an unresolved receiver becomes an `Info` finding that adds no risk).
+
+## Machine Interface
+
+fnpm must stay drivable by scripts and agents (see `docs/AGENTS.md`):
+
+- In JSON mode stdout carries exactly one JSON document. Human output goes through `say!` (stdout normally, stderr in JSON mode); wrapped package-manager commands use `.stdout(output::child_stdout())`.
+- Never prompt unless `output::is_interactive()`. Unattended runs block above policy, they never accept.
+- Security refusals return `output::blocked(...)` so the process exits with code 2.
+- Every command that installs must pass `enforce_supply_chain_gate` and append the args it returns.
 
 ## Testing
 
@@ -62,6 +80,9 @@ This allows accurate differentiation between `regex.exec()` (safe) and `child_pr
 cargo test --lib ast_security_analyzer   # AST analyzer unit tests
 cargo test --test security_tests         # Security integration tests
 cargo test --test integration_tests      # CLI integration tests
+cargo test --test agent_mode_tests       # --json / --yes / exit codes / fnpm allow
+cargo test --test mcp_tests              # fnpm mcp over stdio
+cargo test --test agent_hook_tests       # fnpm hook claude-code stdin/stdout contract
 cargo test --all-features                # Everything
 ```
 
@@ -77,6 +98,7 @@ cargo test --all-features                # Everything
 
 - `skills/fnpm-dev/SKILL.md` — standard development workflow
 - `skills/fnpm-security/SKILL.md` — security audit workflow
+- `plugins/fnpm/skills/fnpm/SKILL.md` — user-facing skill shipped in the Claude Code plugin: how an agent installs packages *with* fnpm (not for developing fnpm). Keep it in sync with the CLI flags and the `fnpm/v1` report
 - `commands/dev-check.md` — checklist for standard changes
 - `commands/security-check.md` — security review checklist
 - `commands/release-smoke.md` — pre-release smoke tests
@@ -89,3 +111,4 @@ All docs live in `docs/`. Key files:
 - `docs/TRANSITIVE_SECURITY.md` — transitive dependency scanning
 - `docs/HOOKS.md` — hook system details
 - `docs/AST_ANALYSIS_GUIDE.md` — AST analysis guide
+- `docs/CLAUDE_CODE.md` — Claude Code plugin, install hook rules

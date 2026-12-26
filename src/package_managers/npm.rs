@@ -130,10 +130,16 @@ impl PackageManager for NpmManager {
     }
 
     fn update(&self, package: Option<String>) -> Result<()> {
+        let config = Config::load_or_default();
         let npm_path = Self::get_real_npm_path();
-        let output = Command::new(npm_path)
-            .arg("update")
-            .arg(package.unwrap_or_default())
+        let requested: Vec<String> = package.iter().cloned().collect();
+        let age_args = enforce_supply_chain_gate(&config, &requested, "npm", &npm_path)?;
+
+        let output = Command::new(&npm_path)
+            .args(["update", "--ignore-scripts"])
+            .args(&age_args)
+            .stdout(crate::output::child_stdout())
+            .args(&requested)
             .env("FNPM_HOOK_ACTIVE", "1") // Prevent hook recursion
             .status()?;
 
@@ -165,12 +171,14 @@ impl PackageManager for NpmManager {
         }
 
         let config = Config::load_or_default();
-        enforce_supply_chain_gate(&config, &[])?;
-
         // Get real npm path to avoid hook recursion
         let npm_path = Self::get_real_npm_path();
-        let status = Command::new(npm_path)
+        let age_args = enforce_supply_chain_gate(&config, &[], "npm", &npm_path)?;
+
+        let status = Command::new(&npm_path)
             .args(["install", "--ignore-scripts"])
+            .args(&age_args)
+            .stdout(crate::output::child_stdout())
             .env("FNPM_HOOK_ACTIVE", "1") // Prevent hook recursion
             .status()?;
 
@@ -185,11 +193,12 @@ impl PackageManager for NpmManager {
 
     fn add(&self, packages: Vec<String>, dev: bool, global: bool) -> Result<()> {
         let config = Config::load_or_default();
-        enforce_supply_chain_gate(&config, &packages)?;
-
         // Get real npm path to avoid hook recursion
         let npm_path = Self::get_real_npm_path();
+        let age_args = enforce_supply_chain_gate(&config, &packages, "npm", &npm_path)?;
+
         let mut args = vec!["install", "--ignore-scripts"];
+        args.extend(age_args.iter().map(|a| a.as_str()));
         if dev {
             args.push("--save-dev");
         }
@@ -198,8 +207,9 @@ impl PackageManager for NpmManager {
         }
         args.extend(packages.iter().map(|p| p.as_str()));
 
-        let status = Command::new(npm_path)
+        let status = Command::new(&npm_path)
             .args(&args)
+            .stdout(crate::output::child_stdout())
             .env("FNPM_HOOK_ACTIVE", "1") // Prevent hook recursion
             .status()?;
 

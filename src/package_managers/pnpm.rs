@@ -137,10 +137,16 @@ impl PackageManager for PnpmManager {
     }
 
     fn update(&self, package: Option<String>) -> Result<()> {
+        let config = Config::load_or_default();
         let binary = PnpmManager::get_binary()?;
+        let requested: Vec<String> = package.iter().cloned().collect();
+        let age_args = enforce_supply_chain_gate(&config, &requested, "pnpm", &binary)?;
+
         let output = Command::new(&binary)
-            .arg("update")
-            .arg(package.unwrap_or_default())
+            .args(["update", "--ignore-scripts"])
+            .args(&age_args)
+            .stdout(crate::output::child_stdout())
+            .args(&requested)
             .status()?;
 
         if !output.success() {
@@ -164,11 +170,13 @@ impl PackageManager for PnpmManager {
         }
 
         let config = Config::load_or_default();
-        enforce_supply_chain_gate(&config, &[])?;
-
         let pnpm_binary = Self::get_binary()?;
+        let age_args = enforce_supply_chain_gate(&config, &[], "pnpm", &pnpm_binary)?;
+
         let status = Command::new(&pnpm_binary)
             .args(["install", "--ignore-scripts"])
+            .args(&age_args)
+            .stdout(crate::output::child_stdout())
             .status()?;
 
         if !status.success() {
@@ -182,10 +190,11 @@ impl PackageManager for PnpmManager {
 
     fn add(&self, packages: Vec<String>, dev: bool, global: bool) -> Result<()> {
         let config = Config::load_or_default();
-        enforce_supply_chain_gate(&config, &packages)?;
-
         let pnpm_binary = Self::get_binary()?;
+        let age_args = enforce_supply_chain_gate(&config, &packages, "pnpm", &pnpm_binary)?;
+
         let mut args = vec!["add", "--ignore-scripts"];
+        args.extend(age_args.iter().map(|a| a.as_str()));
         if dev {
             args.push("-D");
         }
@@ -194,7 +203,10 @@ impl PackageManager for PnpmManager {
         }
         args.extend(packages.iter().map(|p| p.as_str()));
 
-        let status = Command::new(&pnpm_binary).args(&args).status()?;
+        let status = Command::new(&pnpm_binary)
+            .args(&args)
+            .stdout(crate::output::child_stdout())
+            .status()?;
 
         if !status.success() {
             return Err(anyhow!("Failed to add package using pnpm"));
