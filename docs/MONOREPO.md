@@ -215,6 +215,59 @@ is turned off with a warning and the tasks run normally.
 Combined with `...[ref]...`, the unchanged dependencies of affected packages
 come from the cache instead of being rebuilt.
 
+### Remote cache
+
+With a server configured, `--cache` also shares entries between machines:
+a local miss is looked up on the server, and every task stored locally is
+uploaded. Teammates and CI then restore what someone else already built.
+
+fnpm speaks the **Turborepo remote cache API** (`GET` / `HEAD` / `PUT
+<url>/v8/artifacts/<hash>`, `Authorization: Bearer <token>`, `?teamId=` /
+`?slug=`), so any compatible server works: Vercel, the self-hosted
+`turborepo-remote-cache` (S3, GCS, Azure, local disk), or any HTTP server
+that stores `PUT` bodies and serves them back on `GET`. Nothing is installed
+in the repository. It is configured only by environment variables, so tokens
+never land in git; the `TURBO_*` variables are read when the `FNPM_*` ones
+are not set:
+
+| Variable | Fallback | Meaning |
+|----------|----------|---------|
+| `FNPM_REMOTE_CACHE_URL` | `TURBO_API` | Server base URL (e.g. `https://cache.example.com`, `https://vercel.com/api`) |
+| `FNPM_REMOTE_CACHE_TOKEN` | `TURBO_TOKEN` | Bearer token |
+| `FNPM_REMOTE_CACHE_TEAM` | `TURBO_TEAM` | Team: `team_…` is sent as `teamId`, anything else as `slug` |
+| `FNPM_REMOTE_CACHE_READ_ONLY` | `TURBO_REMOTE_CACHE_READ_ONLY` | `1`: download only, never upload |
+| `FNPM_REMOTE_CACHE_SIGNATURE_KEY` | `TURBO_REMOTE_CACHE_SIGNATURE_KEY` | Sign uploads and accept only entries signed with this key |
+
+```yaml
+# CI: everyone reads; only main writes.
+env:
+  FNPM_REMOTE_CACHE_URL: https://cache.example.com
+  FNPM_REMOTE_CACHE_TOKEN: ${{ secrets.FNPM_CACHE_TOKEN }}
+  FNPM_REMOTE_CACHE_SIGNATURE_KEY: ${{ secrets.FNPM_CACHE_KEY }}
+  FNPM_REMOTE_CACHE_READ_ONLY: ${{ github.ref != 'refs/heads/main' && '1' || '' }}
+steps:
+  - run: fnpm run build --filter "...[origin/${{ github.base_ref }}]..." --cache
+```
+
+**Integrity and signatures.** Restoring an artifact writes files into the
+repository, so whoever can write to the cache can change what a build
+produces. Every artifact carries a trailer bound to its cache key: a
+SHA-256 (detects corruption and an artifact served under another key) or,
+with `FNPM_REMOTE_CACHE_SIGNATURE_KEY`, an HMAC-SHA256 with that key. With a
+key set, fnpm uploads signed artifacts and refuses any entry that is unsigned
+or signed with another key; without one, it refuses signed entries it cannot
+verify. A refused entry is a warning and the task runs. Use a signature key
+whenever more than one person or machine can write to the server, and give
+pull requests from forks a read-only setup without the token's write access.
+Paths inside artifacts are validated (no `..`, no absolute paths) before
+anything is written.
+
+**Failures never fail the run.** If the server cannot be reached, or
+refuses the token, fnpm warns once and continues with the local cache. A
+server that refuses uploads (`401` / `403` on `PUT`) turns the rest of the
+run read-only. Artifacts over 1 GiB are not transferred. Artifacts are not
+compressed yet.
+
 ## JSON (`--json`)
 
 `fnpm graph --json`:
@@ -272,8 +325,9 @@ come from the cache instead of being rebuilt.
 
 `status` is `success`, `failed`, `skipped`, or `planned` with `--dry-run`.
 With `--cache`, each task adds `"cache": "hit"` (restored) or `"miss"` (ran;
-stored if it succeeded) and its `cache_key`, and `summary.cached` counts the
-hits. With `--dry-run --cache`, `cache` predicts whether the task would be
+stored if it succeeded), its `cache_key`, and for a hit `"cache_source":
+"local"` or `"remote"`; `summary.cached` counts the hits and
+`summary.cached_remote` those downloaded. With `--dry-run --cache`, `cache` predicts whether the task would be
 restored.
 
 With `--affected` or a `[ref]` selector, both reports add `changes`, one entry
@@ -321,7 +375,7 @@ These keep monorepo support upgradable; new features follow them too:
 1. ~~Workspace graph and topological runner~~ (this page)
 2. ~~`--affected --base <ref>` and `[ref]` selectors~~
 3. ~~Local task cache (`--cache`)~~
-4. Remote cache over HTTP
+4. ~~Remote cache over HTTP (Turborepo API, signed artifacts)~~
 5. Supply-chain audit per workspace package (`fnpm scan` across the monorepo)
 
 ## Known limits

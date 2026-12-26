@@ -568,3 +568,255 @@ fn cache_outside_git_warns_and_runs() {
         .unwrap()
         .contains("running without the cache"));
 }
+
+/// Artifacts stored by the test server, by hash.
+type Artifacts = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
+
+/// A minimal Turborepo-API remote cache: GET / HEAD / PUT on
+/// /v8/artifacts/<hash>, bearer token required. Returns the base URL and
+/// the stored artifacts.
+fn remote_cache_server(token: &'static str) -> (String, Artifacts) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let store: Artifacts = Default::default();
+    let shared = std::sync::Arc::clone(&store);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let target = parts.next().unwrap_or("").to_string();
+            let (mut length, mut auth) = (0usize, String::new());
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                    break;
+                }
+                let (name, value) = header.split_once(':').unwrap_or((&header, ""));
+                match name.trim().to_ascii_lowercase().as_str() {
+                    "content-length" => length = value.trim().parse().unwrap_or(0),
+                    "authorization" => auth = value.trim().to_string(),
+                    _ => {}
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let key = target
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("/v8/artifacts/")
+                .to_string();
+            let mut artifacts = shared.lock().unwrap();
+            let (status, payload) = if auth != format!("Bearer {token}") {
+                ("401 Unauthorized", Vec::new())
+            } else {
+                match method.as_str() {
+                    "PUT" => {
+                        artifacts.insert(key, body);
+                        ("202 Accepted", Vec::new())
+                    }
+                    "GET" => match artifacts.get(&key) {
+                        Some(a) => ("200 OK", a.clone()),
+                        None => ("404 Not Found", Vec::new()),
+                    },
+                    "HEAD" => match artifacts.contains_key(&key) {
+                        true => ("200 OK", Vec::new()),
+                        false => ("404 Not Found", Vec::new()),
+                    },
+                    _ => ("405 Method Not Allowed", Vec::new()),
+                }
+            };
+            drop(artifacts);
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(&payload);
+        }
+    });
+    (url, store)
+}
+
+const REMOTE_VARS: [&str; 10] = [
+    "FNPM_REMOTE_CACHE_URL",
+    "FNPM_REMOTE_CACHE_TOKEN",
+    "FNPM_REMOTE_CACHE_TEAM",
+    "FNPM_REMOTE_CACHE_READ_ONLY",
+    "FNPM_REMOTE_CACHE_SIGNATURE_KEY",
+    "TURBO_API",
+    "TURBO_TOKEN",
+    "TURBO_TEAM",
+    "TURBO_REMOTE_CACHE_READ_ONLY",
+    "TURBO_REMOTE_CACHE_SIGNATURE_KEY",
+];
+
+/// `fnpm run build -r --cache --json` on a "machine": its own local cache
+/// directory and remote settings.
+fn remote_build(dir: &Path, local: &Path, env: &[(&str, &str)]) -> (Value, String) {
+    let mut cmd = fnpm(dir);
+    for var in REMOTE_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env("FNPM_CACHE_DIR", local);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let output = cmd
+        .args(["run", "build", "-r", "--cache", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    (
+        stdout_json(&output),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn sources(report: &Value) -> Vec<String> {
+    report["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            format!(
+                "{}:{}",
+                t["cache"].as_str().unwrap_or("-"),
+                t["cache_source"].as_str().unwrap_or("-")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn remote_cache_shares_tasks_between_machines() {
+    if !npm_available() {
+        eprintln!("npm not found, skipping");
+        return;
+    }
+    let Some(dir) = git_monorepo_with(COUNTED_UI_BUILD) else {
+        return;
+    };
+    let (url, store) = remote_cache_server("s3cr3t");
+    let env = [
+        ("FNPM_REMOTE_CACHE_URL", url.as_str()),
+        ("FNPM_REMOTE_CACHE_TOKEN", "s3cr3t"),
+    ];
+    let runs = || fs::read_to_string(dir.path().join("runs.log")).unwrap_or_default();
+
+    // Machine A builds and uploads.
+    let a = TempDir::new().unwrap();
+    let (report, _) = remote_build(dir.path(), a.path(), &env);
+    assert_eq!(sources(&report), vec!["miss:-", "miss:-"]);
+    assert_eq!(store.lock().unwrap().len(), 2);
+    assert_eq!(runs(), "ui ");
+
+    // Machine B: empty local cache, same inputs → restored from the remote.
+    fs::remove_file(dir.path().join("packages/ui/dist.txt")).unwrap();
+    let b = TempDir::new().unwrap();
+    let (report, _) = remote_build(dir.path(), b.path(), &env);
+    assert_eq!(sources(&report), vec!["hit:remote", "hit:remote"]);
+    assert_eq!(report["summary"]["cached_remote"], 2);
+    assert_eq!(runs(), "ui ", "nothing ran on machine B");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("packages/ui/dist.txt")).unwrap(),
+        "ok"
+    );
+
+    // ...and now it has them locally.
+    let (report, _) = remote_build(dir.path(), b.path(), &env);
+    assert_eq!(sources(&report), vec!["hit:local", "hit:local"]);
+}
+
+#[test]
+fn signed_remote_entries_need_the_key_and_read_only_never_uploads() {
+    if !npm_available() {
+        eprintln!("npm not found, skipping");
+        return;
+    }
+    let Some(dir) = git_monorepo_with(COUNTED_UI_BUILD) else {
+        return;
+    };
+    let (url, store) = remote_cache_server("t");
+    let base = [
+        ("FNPM_REMOTE_CACHE_URL", url.as_str()),
+        ("FNPM_REMOTE_CACHE_TOKEN", "t"),
+    ];
+    let signed = [
+        base[0],
+        base[1],
+        ("FNPM_REMOTE_CACHE_SIGNATURE_KEY", "team-key"),
+    ];
+
+    // Read-only: builds, uploads nothing.
+    let ro = TempDir::new().unwrap();
+    let mut read_only = base.to_vec();
+    read_only.push(("FNPM_REMOTE_CACHE_READ_ONLY", "1"));
+    remote_build(dir.path(), ro.path(), &read_only);
+    assert!(store.lock().unwrap().is_empty());
+
+    // Signed upload.
+    let a = TempDir::new().unwrap();
+    remote_build(dir.path(), a.path(), &signed);
+    assert_eq!(store.lock().unwrap().len(), 2);
+
+    // Without the key, or with another one, the entries are refused and the
+    // tasks run. (Read-only: otherwise they would upload their own unsigned
+    // or wrongly signed artifacts, which keyed clients then refuse too.)
+    for env in [read_only.clone(), {
+        let mut e = read_only.clone();
+        e.push(("FNPM_REMOTE_CACHE_SIGNATURE_KEY", "wrong"));
+        e
+    }] {
+        let fresh = TempDir::new().unwrap();
+        let (report, stderr) = remote_build(dir.path(), fresh.path(), &env);
+        assert_eq!(sources(&report), vec!["miss:-", "miss:-"], "{stderr}");
+        assert!(stderr.contains("remote cache entry rejected"), "{stderr}");
+    }
+
+    // With the key: a remote hit.
+    let b = TempDir::new().unwrap();
+    let (report, _) = remote_build(dir.path(), b.path(), &signed);
+    assert_eq!(sources(&report), vec!["hit:remote", "hit:remote"]);
+
+    // A writer without the key replaces the entries with unsigned ones (a
+    // compromised or misconfigured client): keyed clients refuse them.
+    let rogue = TempDir::new().unwrap();
+    let (report, _) = remote_build(dir.path(), rogue.path(), &base);
+    assert_eq!(sources(&report), vec!["miss:-", "miss:-"]);
+    let c = TempDir::new().unwrap();
+    let (report, stderr) = remote_build(dir.path(), c.path(), &signed);
+    assert_eq!(sources(&report), vec!["miss:-", "miss:-"]);
+    assert!(stderr.contains("not signed"), "{stderr}");
+}
+
+#[test]
+fn an_unreachable_remote_cache_does_not_fail_the_run() {
+    if !npm_available() {
+        eprintln!("npm not found, skipping");
+        return;
+    }
+    let Some(dir) = git_monorepo_with(COUNTED_UI_BUILD) else {
+        return;
+    };
+    let local = TempDir::new().unwrap();
+    let (report, stderr) = remote_build(
+        dir.path(),
+        local.path(),
+        &[("FNPM_REMOTE_CACHE_URL", "http://127.0.0.1:9")],
+    );
+    assert_eq!(report["ok"], true);
+    assert!(stderr.contains("disabled for this run"), "{stderr}");
+    assert_eq!(
+        stderr.matches("disabled for this run").count(),
+        1,
+        "warned once"
+    );
+}

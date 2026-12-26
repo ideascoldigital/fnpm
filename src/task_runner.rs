@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::output;
+use crate::remote_cache::RemoteCache;
 use crate::task_cache::{self, LogLine};
 use crate::workspace::{topological_sort, Workspace};
 
@@ -50,6 +51,14 @@ pub enum CacheStatus {
     Miss,
 }
 
+/// Where a cache hit came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheSource {
+    Local,
+    Remote,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskStatus {
@@ -69,6 +78,8 @@ pub struct TaskOutcome {
     pub error: Option<String>,
     /// Set when the task had a cache key.
     pub cache: Option<CacheStatus>,
+    /// For a hit: the local or the remote cache.
+    pub cache_source: Option<CacheSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +89,8 @@ pub struct RunOptions {
     pub bail: bool,
     /// Restore and store tasks that have a `cache_key`.
     pub cache: bool,
+    /// Also download from / upload to this server.
+    pub remote: Option<Arc<RemoteCache>>,
 }
 
 /// Plan `script` over `selected` packages. Packages without the script are
@@ -222,6 +235,7 @@ pub fn execute(
                     prefix(&task.package, width, i)
                 };
                 let cache = opts.cache;
+                let remote = opts.remote.clone();
                 thread::spawn(move || {
                     let run = RunContext {
                         binary: &binary,
@@ -230,6 +244,7 @@ pub fn execute(
                         force_color,
                         prefix: &prefix,
                         cache,
+                        remote: remote.as_deref(),
                     };
                     let outcome = run_one(&task, &run);
                     let _ = tx.send((i, outcome));
@@ -261,6 +276,7 @@ fn skipped(reason: &str) -> TaskOutcome {
         duration: Duration::ZERO,
         error: Some(reason.to_string()),
         cache: None,
+        cache_source: None,
     }
 }
 
@@ -271,13 +287,33 @@ struct RunContext<'a> {
     force_color: bool,
     prefix: &'a str,
     cache: bool,
+    remote: Option<&'a RemoteCache>,
 }
 
 /// Restore `task` from the cache: its outputs, then its log. `None` when
 /// there is no usable entry.
-fn replay(task: &Task, key: &str, prefix: &str) -> Option<TaskOutcome> {
+fn replay(
+    task: &Task,
+    key: &str,
+    prefix: &str,
+    remote: Option<&RemoteCache>,
+) -> Option<TaskOutcome> {
     let start = Instant::now();
-    let hit = task_cache::lookup(key)?;
+    let (hit, source) = match task_cache::lookup(key) {
+        Some(hit) => (hit, CacheSource::Local),
+        None => {
+            let remote = remote?;
+            let artifact = remote.fetch(key)?;
+            if let Err(e) = task_cache::unpack(key, &artifact, remote.signing_key()) {
+                output::warn(format!(
+                    "{}: remote cache entry rejected ({e}), running it",
+                    task.package
+                ));
+                return None;
+            }
+            (task_cache::lookup(key)?, CacheSource::Remote)
+        }
+    };
     if let Err(e) = hit.restore(&task.dir) {
         output::warn(format!(
             "{}: cache entry not restored ({e}), running it",
@@ -290,7 +326,10 @@ fn replay(task: &Task, key: &str, prefix: &str) -> Option<TaskOutcome> {
         "▶".cyan().bold(),
         task.package.bright_white().bold(),
         task.command.dimmed(),
-        "(cached)".green()
+        match source {
+            CacheSource::Local => "(cached)".green(),
+            CacheSource::Remote => "(cached, remote)".green(),
+        }
     );
     for (is_err, line) in hit.log() {
         print_line(prefix, is_err, &line);
@@ -301,6 +340,7 @@ fn replay(task: &Task, key: &str, prefix: &str) -> Option<TaskOutcome> {
         duration: start.elapsed(),
         error: None,
         cache: Some(CacheStatus::Hit),
+        cache_source: Some(source),
     })
 }
 
@@ -322,7 +362,7 @@ fn prefix(name: &str, width: usize, i: usize) -> String {
 fn run_one(task: &Task, run: &RunContext) -> TaskOutcome {
     let key = task.cache_key.as_deref().filter(|_| run.cache);
     if let Some(key) = key {
-        if let Some(outcome) = replay(task, key, run.prefix) {
+        if let Some(outcome) = replay(task, key, run.prefix, run.remote) {
             return outcome;
         }
     }
@@ -341,8 +381,22 @@ fn run_one(task: &Task, run: &RunContext) -> TaskOutcome {
                     duration_ms: outcome.0.duration.as_millis() as u64,
                     files: task_cache::changed_files(&before, &after, started),
                 };
-                if let Err(e) = task_cache::store(key, &task.dir, &meta, &outcome.1) {
-                    output::warn(format!("{}: not cached ({e})", task.package));
+                match task_cache::store(key, &task.dir, &meta, &outcome.1) {
+                    Ok(()) => {
+                        if let Some(remote) = run.remote.filter(|r| !r.read_only) {
+                            let uploaded =
+                                task_cache::pack(key, remote.signing_key()).and_then(|artifact| {
+                                    remote.upload(key, artifact, meta.duration_ms)
+                                });
+                            if let Err(e) = uploaded {
+                                output::warn(format!(
+                                    "{}: not uploaded to the remote cache ({e})",
+                                    task.package
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => output::warn(format!("{}: not cached ({e})", task.package)),
                 }
             }
         }
@@ -401,6 +455,7 @@ fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
                 duration: start.elapsed(),
                 error: Some(format!("cannot start {binary}: {e}")),
                 cache: None,
+                cache_source: None,
             };
             return (outcome, Vec::new(), None);
         }
@@ -436,6 +491,7 @@ fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
             duration,
             error: None,
             cache: None,
+            cache_source: None,
         },
         Ok(status) => TaskOutcome {
             status: TaskStatus::Failed,
@@ -446,6 +502,7 @@ fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
                 None => "terminated by a signal".to_string(),
             }),
             cache: None,
+            cache_source: None,
         },
         Err(e) => TaskOutcome {
             status: TaskStatus::Failed,
@@ -453,6 +510,7 @@ fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
             duration,
             error: Some(e.to_string()),
             cache: None,
+            cache_source: None,
         },
     };
     let lines = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
@@ -683,6 +741,7 @@ mod tests {
             concurrency: 2,
             bail: true,
             cache: false,
+            remote: None,
         };
         let out = execute(&tasks, "sh", &["run.sh".to_string()], &opts);
         assert_eq!(out[0].status, TaskStatus::Failed);
@@ -724,6 +783,7 @@ mod tests {
             concurrency: 4,
             bail: true,
             cache: false,
+            remote: None,
         };
         let out = execute(&tasks, "sh", &["run.sh".to_string()], &opts);
         assert!(
@@ -756,6 +816,7 @@ mod tests {
             concurrency: 1,
             bail: true,
             cache: true,
+            remote: None,
         };
         let args = ["run.sh".to_string()];
 

@@ -176,6 +176,9 @@ struct TaskReport {
     /// `hit` (restored) or `miss` (ran), with `--cache`.
     #[serde(skip_serializing_if = "Option::is_none")]
     cache: Option<task_runner::CacheStatus>,
+    /// `local` or `remote`, for a hit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_source: Option<task_runner::CacheSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_key: Option<String>,
 }
@@ -186,6 +189,8 @@ struct RunSummary {
     success: usize,
     /// Of the successful ones, restored from the cache.
     cached: usize,
+    /// Of the cached ones, downloaded from the remote cache.
+    cached_remote: usize,
     failed: usize,
     skipped: usize,
 }
@@ -254,11 +259,31 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
         ));
     }
 
+    // The remote cache comes from the environment only; a bad setting
+    // never stops the run.
+    let remote = if cache {
+        match crate::remote_cache::RemoteCache::from_env() {
+            Ok(remote) => remote.map(std::sync::Arc::new),
+            Err(e) => {
+                output::warn(format!("remote cache not used: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     if !tasks.is_empty() {
-        let cache_note = if cache {
-            format!(", cache {}", crate::task_cache::cache_dir().display())
-        } else {
-            String::new()
+        let cache_note = match (&remote, cache) {
+            (Some(r), _) => format!(
+                ", cache {} + remote {}{}{}",
+                crate::task_cache::cache_dir().display(),
+                r.url(),
+                if r.read_only { " (read-only)" } else { "" },
+                if r.is_signed() { " (signed)" } else { "" }
+            ),
+            (None, true) => format!(", cache {}", crate::task_cache::cache_dir().display()),
+            (None, false) => String::new(),
         };
         say!(
             "{} {} in {} package(s) with {} (concurrency {}{})",
@@ -280,7 +305,21 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
 
     let start = Instant::now();
     let outcomes = if args.dry_run {
-        for task in &tasks {
+        // Where each task's entry is: local, remote (HEAD), or nowhere.
+        let predicted: Vec<Option<task_runner::CacheSource>> = tasks
+            .iter()
+            .map(|task| {
+                let key = task.cache_key.as_deref().filter(|_| cache)?;
+                if crate::task_cache::lookup(key).is_some() {
+                    Some(task_runner::CacheSource::Local)
+                } else if remote.as_ref().is_some_and(|r| r.exists(key)) {
+                    Some(task_runner::CacheSource::Remote)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (task, source) in tasks.iter().zip(&predicted) {
             let waits: Vec<&str> = task
                 .depends_on
                 .iter()
@@ -291,38 +330,36 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
             } else {
                 format!("  (after {})", waits.join(", "))
             };
-            let hit = cache
-                && task
-                    .cache_key
-                    .as_deref()
-                    .is_some_and(|k| crate::task_cache::lookup(k).is_some());
+            let note = match source {
+                Some(task_runner::CacheSource::Local) => " (cached)",
+                Some(task_runner::CacheSource::Remote) => " (cached, remote)",
+                None => "",
+            };
             say!(
                 "  {} {} {}{}{}",
                 "•".cyan(),
                 task.package.bright_white(),
                 task.command.dimmed(),
                 after.dimmed(),
-                if hit {
-                    " (cached)".green().to_string()
-                } else {
-                    String::new()
-                }
+                note.green()
             );
         }
         tasks
             .iter()
-            .map(|task| task_runner::TaskOutcome {
+            .zip(predicted)
+            .map(|(task, source)| task_runner::TaskOutcome {
                 status: TaskStatus::Planned,
                 exit_code: None,
                 duration: Duration::ZERO,
                 error: None,
-                cache: task.cache_key.as_deref().filter(|_| cache).map(|k| {
-                    if crate::task_cache::lookup(k).is_some() {
+                cache: task.cache_key.as_ref().filter(|_| cache).map(|_| {
+                    if source.is_some() {
                         task_runner::CacheStatus::Hit
                     } else {
                         task_runner::CacheStatus::Miss
                     }
                 }),
+                cache_source: source,
             })
             .collect()
     } else if tasks.is_empty() {
@@ -333,6 +370,7 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
             concurrency,
             bail: args.bail,
             cache,
+            remote: remote.clone(),
         };
         let outcomes = task_runner::execute(
             &tasks,
@@ -357,6 +395,9 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
                 summary.success += 1;
                 if o.cache == Some(task_runner::CacheStatus::Hit) {
                     summary.cached += 1;
+                    if o.cache_source == Some(task_runner::CacheSource::Remote) {
+                        summary.cached_remote += 1;
+                    }
                 }
             }
             TaskStatus::Failed => summary.failed += 1,
@@ -403,6 +444,7 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
                     duration_ms: o.duration.as_millis() as u64,
                     error: o.error.clone(),
                     cache: o.cache,
+                    cache_source: o.cache_source,
                     cache_key: t.cache_key.clone().filter(|_| cache),
                 })
                 .collect(),
@@ -434,9 +476,14 @@ fn print_summary(
     say!();
     for (task, o) in tasks.iter().zip(outcomes) {
         let (mark, detail) = match o.status {
-            TaskStatus::Success if o.cache == Some(task_runner::CacheStatus::Hit) => {
-                ("✓".green(), "cached".to_string())
-            }
+            TaskStatus::Success if o.cache == Some(task_runner::CacheStatus::Hit) => (
+                "✓".green(),
+                if o.cache_source == Some(task_runner::CacheSource::Remote) {
+                    "cached (remote)".to_string()
+                } else {
+                    "cached".to_string()
+                },
+            ),
             TaskStatus::Success => ("✓".green(), format!("{:.1}s", o.duration.as_secs_f64())),
             TaskStatus::Failed => ("✗".red(), o.error.clone().unwrap_or_default()),
             TaskStatus::Skipped => ("○".yellow(), o.error.clone().unwrap_or_default()),

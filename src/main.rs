@@ -26,6 +26,7 @@ pub mod output;
 pub mod package_manager;
 pub mod package_managers;
 pub mod release_age;
+pub mod remote_cache;
 pub mod report;
 pub mod security;
 pub mod task_cache;

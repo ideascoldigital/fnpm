@@ -249,7 +249,7 @@ fnpm run build -r --cache        # skip what did not change (local cache, no con
 | `fnpm run <script>` | Run package script |
 | `fnpm run <script> -r` / `--filter <sel>` | Run it across a monorepo, dependencies first (`--parallel`, `--concurrency`, `--dry-run`) |
 | `fnpm run <script> --affected [--base <ref>]` | Only packages changed since a git ref, and their dependents |
-| `fnpm run <script> -r --cache` | Restore unchanged tasks (outputs + log) from the local cache |
+| `fnpm run <script> -r --cache` | Restore unchanged tasks (outputs + log) from the local cache, and from a remote one when `FNPM_REMOTE_CACHE_URL` is set |
 | `fnpm graph` | Show workspace packages, dependencies and build order (`--affected` too) |
 | `fnpm dlx <cmd>` | Execute command (like npx), audited first. Hooks also audit `npx`, `pnpx`, `bunx`, `dx`, `pnpm dlx`, `yarn dlx`, `bun x` |
 | `fnpm doctor` | Run diagnostics + drama score detection |
@@ -287,6 +287,7 @@ src/
 ├── affected.rs          # Packages changed since a git ref (--affected, [ref])
 ├── lockfile_diff.rs     # Which packages a pnpm/npm lockfile change touches
 ├── task_cache.rs        # Local task cache: input hashes, output capture, replay
+├── remote_cache.rs      # Remote task cache over HTTP (Turborepo API)
 ├── package_manager.rs   # Package manager trait
 └── package_managers/    # npm, yarn, pnpm, bun, deno implementations
 ```

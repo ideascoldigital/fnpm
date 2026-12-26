@@ -300,7 +300,7 @@ pub struct Meta {
 /// One line of a task's output: `true` for stderr.
 pub type LogLine = (bool, String);
 
-fn entry_dir(key: &str) -> PathBuf {
+pub(crate) fn entry_dir(key: &str) -> PathBuf {
     cache_dir().join(&key[..2.min(key.len())]).join(key)
 }
 
@@ -368,6 +368,30 @@ impl Hit {
 /// Store a successful task's outputs and log under `key`. Concurrent stores
 /// of the same key are harmless: the first one wins.
 pub fn store(key: &str, package_dir: &Path, meta: &Meta, log: &[LogLine]) -> Result<()> {
+    let mut text = String::new();
+    for (is_err, line) in log {
+        text.push_str(if *is_err { "e " } else { "o " });
+        text.push_str(line);
+        text.push('\n');
+    }
+    write_entry(key, meta, text.as_bytes(), &mut |rel, dest| {
+        fs::copy(package_dir.join(rel), dest)
+            .map(|_| ())
+            .with_context(|| format!("cannot cache {}", rel.display()))
+    })
+}
+
+/// Write an entry atomically: into a temporary directory renamed into place,
+/// with `meta.json` last. `write_file(rel, dest)` provides each output.
+fn write_entry(
+    key: &str,
+    meta: &Meta,
+    log: &[u8],
+    write_file: &mut dyn FnMut(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    if key.len() < 2 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("invalid cache key {key:?}");
+    }
     let final_dir = entry_dir(key);
     if final_dir.join("meta.json").is_file() {
         return Ok(());
@@ -388,16 +412,9 @@ pub fn store(key: &str, package_dir: &Path, meta: &Meta, log: &[LogLine]) -> Res
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(package_dir.join(&rel_path), &dest)
-                .with_context(|| format!("cannot cache {rel}"))?;
+            write_file(&rel_path, &dest)?;
         }
-        let mut text = String::new();
-        for (is_err, line) in log {
-            text.push_str(if *is_err { "e " } else { "o " });
-            text.push_str(line);
-            text.push('\n');
-        }
-        fs::write(tmp.join("output.log"), text)?;
+        fs::write(tmp.join("output.log"), log)?;
         // meta.json last: an entry without it is never read.
         fs::write(tmp.join("meta.json"), serde_json::to_vec_pretty(meta)?)?;
         Ok(())
@@ -411,6 +428,203 @@ pub fn store(key: &str, package_dir: &Path, meta: &Meta, log: &[LogLine]) -> Res
         let _ = fs::remove_dir_all(&tmp);
     }
     Ok(())
+}
+
+// ----------------------------------------------------------- artifacts
+//
+// An entry travels to a remote cache as one artifact:
+//
+//   "FNPMART1" | signed: u8 | meta: u64 len + JSON | log: u64 len + bytes
+//   | files: u32 count, then per file u64 len + path, u32 mode, u64 len + bytes
+//   | trailer: 32 bytes
+//
+// The trailer is HMAC-SHA256(signing key, cache key || everything before
+// it) when signed, else SHA-256(cache key || everything before it). Binding
+// the cache key means a valid artifact cannot be served under another key.
+
+const ARTIFACT_MAGIC: &[u8; 8] = b"FNPMART1";
+const TRAILER_LEN: usize = 32;
+
+/// HMAC-SHA256 (RFC 2104).
+pub fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(block.map(|b| b ^ 0x36));
+    for part in message {
+        inner.update(part);
+    }
+    let mut outer = Sha256::new();
+    outer.update(block.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+fn trailer(cache_key: &str, body: &[u8], signing_key: Option<&[u8]>) -> [u8; 32] {
+    match signing_key {
+        Some(k) => hmac_sha256(k, &[cache_key.as_bytes(), body]),
+        None => {
+            let mut h = Sha256::new();
+            h.update(cache_key.as_bytes());
+            h.update(body);
+            h.finalize().into()
+        }
+    }
+}
+
+/// Constant-time comparison, so a forged trailer cannot be guessed byte by
+/// byte from timings.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(unix)]
+fn file_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.permissions().mode())
+        .unwrap_or(0)
+}
+
+#[cfg(not(unix))]
+fn file_mode(_path: &Path) -> u32 {
+    0
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if mode != 0 {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777));
+    }
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) {}
+
+/// Serialize the local entry `key` as an artifact.
+pub fn pack(key: &str, signing_key: Option<&[u8]>) -> Result<Vec<u8>> {
+    let dir = entry_dir(key);
+    let meta_bytes = fs::read(dir.join("meta.json")).context("no local entry to upload")?;
+    let meta: Meta = serde_json::from_slice(&meta_bytes)?;
+    let log = fs::read(dir.join("output.log")).unwrap_or_default();
+
+    let mut out = Vec::new();
+    out.extend_from_slice(ARTIFACT_MAGIC);
+    out.push(u8::from(signing_key.is_some()));
+    out.extend_from_slice(&(meta_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(&(log.len() as u64).to_le_bytes());
+    out.extend_from_slice(&log);
+    out.extend_from_slice(&(meta.files.len() as u32).to_le_bytes());
+    for rel in &meta.files {
+        let rel_path = safe_relative(rel).ok_or_else(|| anyhow!("unsafe path {rel}"))?;
+        let path = dir.join("files").join(&rel_path);
+        let content = fs::read(&path).with_context(|| format!("cannot read {rel}"))?;
+        out.extend_from_slice(&(rel.len() as u64).to_le_bytes());
+        out.extend_from_slice(rel.as_bytes());
+        out.extend_from_slice(&file_mode(&path).to_le_bytes());
+        out.extend_from_slice(&(content.len() as u64).to_le_bytes());
+        out.extend_from_slice(&content);
+    }
+    let t = trailer(key, &out, signing_key);
+    out.extend_from_slice(&t);
+    Ok(out)
+}
+
+/// A bounds-checked reader over an artifact: malformed input is an error,
+/// never a panic.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or_else(|| anyhow!("truncated artifact"))?;
+        let out = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into()?))
+    }
+    fn u64(&mut self) -> Result<usize> {
+        let n = u64::from_le_bytes(self.take(8)?.try_into()?);
+        usize::try_from(n).map_err(|_| anyhow!("artifact field too large"))
+    }
+    fn chunk(&mut self) -> Result<&'a [u8]> {
+        let n = self.u64()?;
+        self.take(n)
+    }
+}
+
+/// Verify an artifact downloaded for `key` and write it as the local entry.
+/// With a `signing_key`, only artifacts signed with it are accepted; without
+/// one, signed artifacts cannot be checked and are refused.
+pub fn unpack(key: &str, artifact: &[u8], signing_key: Option<&[u8]>) -> Result<()> {
+    if artifact.len() < ARTIFACT_MAGIC.len() + 1 + TRAILER_LEN
+        || &artifact[..ARTIFACT_MAGIC.len()] != ARTIFACT_MAGIC
+    {
+        bail!("not an fnpm cache artifact");
+    }
+    let (body, given) = artifact.split_at(artifact.len() - TRAILER_LEN);
+    let signed = body[ARTIFACT_MAGIC.len()] == 1;
+    match (signed, signing_key) {
+        (false, Some(_)) => bail!("artifact is not signed, and a signature key is set"),
+        (true, None) => {
+            bail!("artifact is signed; set FNPM_REMOTE_CACHE_SIGNATURE_KEY to verify it")
+        }
+        _ => {}
+    }
+    if !same(&trailer(key, body, signing_key), given) {
+        bail!(if signed {
+            "artifact signature does not match"
+        } else {
+            "artifact is corrupted"
+        });
+    }
+
+    let mut r = Reader {
+        bytes: body,
+        pos: ARTIFACT_MAGIC.len() + 1,
+    };
+    let meta: Meta = serde_json::from_slice(r.chunk()?)?;
+    if meta.version != CACHE_VERSION {
+        bail!("artifact from another cache version ({})", meta.version);
+    }
+    let log = r.chunk()?;
+    let count = r.u32()? as usize;
+    let mut files: HashMap<String, (u32, &[u8])> = HashMap::new();
+    let mut order = Vec::new();
+    for _ in 0..count {
+        let rel = std::str::from_utf8(r.chunk()?)?.to_string();
+        let mode = r.u32()?;
+        let content = r.chunk()?;
+        order.push(rel.clone());
+        files.insert(rel, (mode, content));
+    }
+    if order != meta.files {
+        bail!("artifact files do not match its metadata");
+    }
+    write_entry(key, &meta, log, &mut |rel, dest| {
+        let name = rel.to_string_lossy().replace('\\', "/");
+        let (mode, content) = files
+            .get(&name)
+            .ok_or_else(|| anyhow!("missing {name} in artifact"))?;
+        fs::write(dest, content)?;
+        set_mode(dest, *mode);
+        Ok(())
+    })
 }
 
 /// Remove entries not used for `max_idle`, and abandoned temporary
@@ -602,5 +816,86 @@ mod tests {
         assert!(safe_relative("dist/a.js").is_some());
         assert!(safe_relative("../etc/passwd").is_none());
         assert!(safe_relative("/etc/passwd").is_none());
+    }
+
+    #[test]
+    fn hmac_matches_rfc_4231() {
+        // Test case 2.
+        let mac = hmac_sha256(b"Jefe", &[b"what do ya want ", b"for nothing?"]);
+        assert_eq!(
+            hex(mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    fn stored_entry(key: &str) -> TempDir {
+        let pkg = TempDir::new().unwrap();
+        fs::create_dir_all(pkg.path().join("dist")).unwrap();
+        fs::write(pkg.path().join("dist/out.js"), "built").unwrap();
+        let meta = Meta {
+            version: CACHE_VERSION.to_string(),
+            package: "ui".into(),
+            script: "build".into(),
+            command: "tsc".into(),
+            created: "now".into(),
+            duration_ms: 5,
+            files: vec!["dist/out.js".into()],
+        };
+        store(key, pkg.path(), &meta, &[(false, "ok".to_string())]).unwrap();
+        pkg
+    }
+
+    #[test]
+    #[serial]
+    fn artifacts_round_trip_and_reject_tampering() {
+        let local = TempDir::new().unwrap();
+        std::env::set_var("FNPM_CACHE_DIR", local.path());
+        let key = "12".repeat(32);
+        let _pkg = stored_entry(&key);
+
+        for signing in [None, Some(&b"team-secret"[..])] {
+            let artifact = pack(&key, signing).unwrap();
+
+            // Into a fresh local cache.
+            let other = TempDir::new().unwrap();
+            std::env::set_var("FNPM_CACHE_DIR", other.path());
+            unpack(&key, &artifact, signing).unwrap();
+            let hit = lookup(&key).expect("unpacked");
+            assert_eq!(hit.log(), vec![(false, "ok".to_string())]);
+            let target = TempDir::new().unwrap();
+            hit.restore(target.path()).unwrap();
+            assert_eq!(
+                fs::read_to_string(target.path().join("dist/out.js")).unwrap(),
+                "built"
+            );
+
+            // A flipped byte, another key, a wrong or missing signing key.
+            let mut tampered = artifact.clone();
+            let n = tampered.len() - 40;
+            tampered[n] ^= 1;
+            let fresh = "34".repeat(32);
+            assert!(unpack(&fresh, &tampered, signing).is_err());
+            assert!(
+                unpack(&fresh, &artifact, signing).is_err(),
+                "bound to its key"
+            );
+            assert!(unpack(&fresh, &artifact, Some(b"other")).is_err());
+            if signing.is_some() {
+                assert!(
+                    unpack(&fresh, &artifact, None).is_err(),
+                    "signed needs the key"
+                );
+            } else {
+                assert!(
+                    unpack(&fresh, &artifact, Some(b"k")).is_err(),
+                    "unsigned refused"
+                );
+            }
+            assert!(unpack(&fresh, b"garbage", signing).is_err());
+            assert!(unpack(&fresh, &artifact[..artifact.len() / 2], signing).is_err());
+            assert!(lookup(&fresh).is_none());
+            std::env::set_var("FNPM_CACHE_DIR", local.path());
+        }
+        std::env::remove_var("FNPM_CACHE_DIR");
     }
 }
