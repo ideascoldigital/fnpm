@@ -18,7 +18,7 @@ impl NpmManager {
     }
 
     /// Find the real npm executable, avoiding FNPM hooks
-    fn get_real_npm_path() -> String {
+    pub(crate) fn get_real_npm_path() -> String {
         // Get home directory for user-specific paths
         let home = if cfg!(windows) {
             env::var("USERPROFILE").unwrap_or_default()

@@ -58,6 +58,13 @@ src/
 ├── doctor.rs            # System diagnostics
 ├── hooks.rs             # Hook system
 ├── adapt.rs / adapter.rs # Anti-corruption layer generation
+├── workspace.rs         # Monorepo graph: workspace discovery, edges, --filter
+├── task_runner.rs       # Topological, concurrent script runner over the graph
+├── affected.rs          # git diff since a ref → changed packages (--affected, [ref])
+├── lockfile_diff.rs     # per-package impact of a pnpm/npm lockfile change
+├── task_cache.rs        # task cache: SHA-256 input keys, snapshot outputs, replay, signed artifacts
+├── remote_cache.rs      # remote cache client (Turborepo API: GET/HEAD/PUT /v8/artifacts/<hash>)
+├── workspace_cli.rs     # `fnpm run -r/--filter` and `fnpm graph` (human + JSON)
 ├── package_manager.rs   # Package manager trait + supply-chain gate
 └── package_managers/    # npm, yarn, pnpm, bun, deno
 ```
@@ -100,6 +107,7 @@ src/
 
 - [README.md](README.md) - Main documentation
 - [docs/AGENTS.md](docs/AGENTS.md) - JSON output, non-interactive mode, `fnpm allow`, exit codes
+- [docs/MONOREPO.md](docs/MONOREPO.md) - Monorepos: `fnpm graph`, `fnpm run -r/--filter`, JSON reports, design rules
 - [docs/MCP.md](docs/MCP.md) - `fnpm mcp` server: tools, registration, blocked-vs-error semantics
 - [docs/CLAUDE_CODE.md](docs/CLAUDE_CODE.md) - Claude Code plugin: MCP server, `fnpm` skill, install hook
 - [docs/SECURITY.md](docs/SECURITY.md) - Security architecture and features
@@ -130,6 +138,12 @@ fnpm remove <package>
 
 # Scripts
 fnpm run <script>
+fnpm run <script> -r                 # monorepo: every package, dependencies first
+fnpm run <script> --filter web...    # monorepo: pnpm selector syntax
+fnpm run <script> --affected         # monorepo: changed since main + dependents
+fnpm run <script> -r --cache         # monorepo: restore unchanged tasks from the local cache
+FNPM_REMOTE_CACHE_URL=… FNPM_REMOTE_CACHE_TOKEN=… fnpm run build -r --cache   # + remote cache
+fnpm graph --json                    # monorepo: packages, edges, order
 fnpm dlx <command>   # audited; hooks also audit npx, pnpx, bunx, dx, <pm> dlx, bun x
 
 # Diagnostics

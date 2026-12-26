@@ -18,7 +18,7 @@ impl LockFileManager for YarnManager {
 }
 
 impl YarnManager {
-    fn get_binary() -> Result<String> {
+    pub(crate) fn get_binary() -> Result<String> {
         // Get home directory for user-specific paths
         let home = if cfg!(windows) {
             std::env::var("USERPROFILE").unwrap_or_default()

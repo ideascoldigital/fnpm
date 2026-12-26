@@ -55,8 +55,14 @@ user before `fnpm allow`. See [CLAUDE_CODE.md](CLAUDE_CODE.md).
 | `--json` | all (global) | JSON result on stdout; implies non-interactive |
 | `--yes`, `-y` | all (global) | never prompt; decide by policy |
 | `--max-risk <level>` | `add`, `scan` | highest risk accepted without review: `safe`, `low` (default), `medium`, `high`, `critical` |
-| `--dry-run` | `add` | audit only, install nothing |
+| `--cache` | `run -r` | restore unchanged tasks from the local cache (and the remote one, `FNPM_REMOTE_CACHE_URL`); tasks report `cache: hit/miss` and `cache_source: local/remote` |
+| `--dry-run` | `add`, `run -r` | `add`: audit only, install nothing; `run -r`: print the task plan, run nothing |
 | `--no-audit` | `add` | skip the audit (recorded as a warning) |
+
+In a monorepo, `fnpm graph --json` and `fnpm run <script> -r --json` (or
+`--filter`, `--affected`) return the workspace graph and one result per task,
+plus the git `changes` behind an `--affected` or `[ref]` selection; see
+[MONOREPO.md](MONOREPO.md#json---json). A failed task exits `1`.
 
 `fnpm scan` exits with `2` only when `--max-risk` is given explicitly, so it can
 gate CI without changing the default behaviour.

@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
@@ -198,7 +198,13 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        let config_path = Self::get_config_path()?;
+        Self::load_from(Path::new("."))
+    }
+
+    /// Load `.fnpm/config.json` from `dir` instead of the current directory
+    /// (a workspace root when fnpm runs from inside a member package).
+    pub fn load_from(dir: &Path) -> Result<Self> {
+        let config_path = dir.join(".fnpm").join("config.json");
         if !config_path.exists() {
             return Err(anyhow!("No configuration found. Run 'fnpm setup' first"));
         }
