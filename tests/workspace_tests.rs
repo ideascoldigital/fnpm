@@ -244,6 +244,10 @@ fn git(dir: &Path, args: &[&str]) {
 
 /// The monorepo committed on `main`, then on a `feature` branch.
 fn git_monorepo() -> Option<TempDir> {
+    git_monorepo_with(SLOW_UI_BUILD)
+}
+
+fn git_monorepo_with(ui_build: &str) -> Option<TempDir> {
     if std::process::Command::new("git")
         .arg("--version")
         .output()
@@ -252,8 +256,9 @@ fn git_monorepo() -> Option<TempDir> {
         eprintln!("git not found, skipping");
         return None;
     }
-    let dir = monorepo(SLOW_UI_BUILD);
+    let dir = monorepo(ui_build);
     let root = dir.path();
+    fs::write(root.join(".gitignore"), "dist.txt\nruns.log\n").unwrap();
     git(root, &["init", "-q", "-b", "main"]);
     git(root, &["config", "user.email", "test@example.com"]);
     git(root, &["config", "user.name", "test"]);
@@ -439,4 +444,127 @@ fn a_lockfile_change_affects_only_the_packages_it_resolves_for() {
         changes["lockfiles"],
         json!([{"file": "package-lock.json", "packages": ["@acme/ui"]}])
     );
+}
+
+/// `ui build` records each real run in runs.log, then writes dist.txt.
+const COUNTED_UI_BUILD: &str = "node -e \"require('fs').appendFileSync('../../runs.log', 'ui '); require('fs').writeFileSync('dist.txt', 'ok')\"";
+
+fn cached_build(dir: &Path, cache: &Path) -> Value {
+    let output = fnpm(dir)
+        .env("FNPM_CACHE_DIR", cache)
+        .args(["run", "build", "-r", "--cache", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    stdout_json(&output)
+}
+
+fn cache_statuses(report: &Value) -> Vec<String> {
+    report["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            format!(
+                "{}:{}",
+                t["package"].as_str().unwrap(),
+                t["cache"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn cache_restores_unchanged_tasks_and_reruns_changed_ones() {
+    if !npm_available() {
+        eprintln!("npm not found, skipping");
+        return;
+    }
+    let Some(dir) = git_monorepo_with(COUNTED_UI_BUILD) else {
+        return;
+    };
+    let cache = TempDir::new().unwrap();
+    let runs = || fs::read_to_string(dir.path().join("runs.log")).unwrap_or_default();
+
+    let first = cached_build(dir.path(), cache.path());
+    assert_eq!(cache_statuses(&first), vec!["@acme/ui:miss", "web:miss"]);
+    assert_eq!(runs(), "ui ");
+
+    // Outputs are restored from the cache, and the script does not run.
+    fs::remove_file(dir.path().join("packages/ui/dist.txt")).unwrap();
+    let second = cached_build(dir.path(), cache.path());
+    assert_eq!(cache_statuses(&second), vec!["@acme/ui:hit", "web:hit"]);
+    assert_eq!(second["summary"]["cached"], 2);
+    assert_eq!(runs(), "ui ");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("packages/ui/dist.txt")).unwrap(),
+        "ok"
+    );
+
+    // A change in ui invalidates ui and web (which depends on it).
+    fs::write(dir.path().join("packages/ui/index.js"), "export {}\n").unwrap();
+    let third = cached_build(dir.path(), cache.path());
+    assert_eq!(cache_statuses(&third), vec!["@acme/ui:miss", "web:miss"]);
+    assert_eq!(runs(), "ui ui ");
+
+    // A change in web only invalidates web.
+    fs::write(dir.path().join("apps/web/main.js"), "\n").unwrap();
+    let fourth = cached_build(dir.path(), cache.path());
+    assert_eq!(cache_statuses(&fourth), vec!["@acme/ui:hit", "web:miss"]);
+    assert_eq!(runs(), "ui ui ");
+
+    // --dry-run predicts the hits.
+    let output = fnpm(dir.path())
+        .env("FNPM_CACHE_DIR", cache.path())
+        .args(["run", "build", "-r", "--cache", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cache_statuses(&stdout_json(&output)),
+        vec!["@acme/ui:hit", "web:hit"]
+    );
+}
+
+#[test]
+fn failed_tasks_are_not_cached() {
+    if !npm_available() {
+        eprintln!("npm not found, skipping");
+        return;
+    }
+    let Some(dir) = git_monorepo_with("node -e \"process.exit(1)\"") else {
+        return;
+    };
+    let cache = TempDir::new().unwrap();
+    for _ in 0..2 {
+        let output = fnpm(dir.path())
+            .env("FNPM_CACHE_DIR", cache.path())
+            .args(["run", "build", "-r", "--cache", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(stdout_json(&output)["tasks"][0]["cache"], "miss");
+    }
+}
+
+#[test]
+fn cache_outside_git_warns_and_runs() {
+    if !npm_available() {
+        eprintln!("npm not found, skipping");
+        return;
+    }
+    let dir = monorepo(COUNTED_UI_BUILD);
+    let cache = TempDir::new().unwrap();
+    let output = fnpm(dir.path())
+        .env("FNPM_CACHE_DIR", cache.path())
+        .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+        .args(["run", "build", "-r", "--cache", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(report["tasks"][0]["cache"], Value::Null);
+    assert!(report["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("running without the cache"));
 }

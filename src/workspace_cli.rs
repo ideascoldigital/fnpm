@@ -29,7 +29,62 @@ pub struct RunArgs {
     pub parallel: bool,
     pub bail: bool,
     pub dry_run: bool,
+    /// `--cache`: restore unchanged tasks, store successful ones.
+    pub cache: bool,
     pub changes: ChangeArgs,
+}
+
+/// Give every task its cache key. Returns `false` (after a warning) when the
+/// cache cannot be used here, e.g. outside a git repository.
+fn assign_cache_keys(ws: &Workspace, tasks: &mut [task_runner::Task], manager: &str) -> bool {
+    use crate::task_cache;
+    let mut hashes: BTreeMap<String, String> = BTreeMap::new();
+    let mut hash_of = |name: &str| -> Result<String> {
+        if let Some(h) = hashes.get(name) {
+            return Ok(h.clone());
+        }
+        let pkg = ws
+            .get(name)
+            .ok_or_else(|| anyhow!("unknown package {name}"))?;
+        let h = task_cache::package_hash(&pkg.dir, &ws.nested_paths(name))?;
+        hashes.insert(name.to_string(), h.clone());
+        Ok(h)
+    };
+    let global = task_cache::global_hash(&ws.root);
+    let env = task_cache::build_env();
+    let node = task_cache::node_version();
+    let mut keys = Vec::with_capacity(tasks.len());
+    for task in tasks.iter() {
+        let result = (|| -> Result<String> {
+            let own = hash_of(&task.package)?;
+            let mut deps = BTreeMap::new();
+            for dep in ws.dependency_closure(&task.package) {
+                deps.insert(dep.clone(), hash_of(&dep)?);
+            }
+            Ok(task_cache::task_key(&task_cache::KeyInputs {
+                package: &task.package,
+                script: &task.script,
+                command: &task.command,
+                manager,
+                package_hash: &own,
+                dependencies: &deps,
+                global_hash: &global,
+                env: &env,
+                node_version: &node,
+            }))
+        })();
+        match result {
+            Ok(key) => keys.push(key),
+            Err(e) => {
+                output::warn(format!("running without the cache: {e}"));
+                return false;
+            }
+        }
+    }
+    for (task, key) in tasks.iter_mut().zip(keys) {
+        task.cache_key = Some(key);
+    }
+    true
 }
 
 fn find_workspace(head: Option<String>) -> Result<(Workspace, std::path::PathBuf)> {
@@ -118,12 +173,19 @@ struct TaskReport {
     duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// `hit` (restored) or `miss` (ran), with `--cache`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache: Option<task_runner::CacheStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_key: Option<String>,
 }
 
 #[derive(Serialize, Default)]
 struct RunSummary {
     total: usize,
     success: usize,
+    /// Of the successful ones, restored from the cache.
+    cached: usize,
     failed: usize,
     skipped: usize,
 }
@@ -176,7 +238,8 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
                 .unwrap_or(4)
         })
         .max(1);
-    let (tasks, missing) = task_runner::plan(&ws, &selected, &script, args.parallel)?;
+    let (mut tasks, missing) = task_runner::plan(&ws, &selected, &script, args.parallel)?;
+    let cache = args.cache && !tasks.is_empty() && assign_cache_keys(&ws, &mut tasks, &manager);
     // With a change-based selection, nothing to run is a normal outcome.
     let by_changes = !ws.recorded_changes().is_empty();
     if tasks.is_empty() && by_changes {
@@ -192,13 +255,19 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
     }
 
     if !tasks.is_empty() {
+        let cache_note = if cache {
+            format!(", cache {}", crate::task_cache::cache_dir().display())
+        } else {
+            String::new()
+        };
         say!(
-            "{} {} in {} package(s) with {} (concurrency {})",
+            "{} {} in {} package(s) with {} (concurrency {}{})",
             "fnpm:".cyan().bold(),
             script.bright_white().bold(),
             tasks.len(),
             manager.bright_white(),
-            concurrency
+            concurrency,
+            cache_note
         );
     }
     if !missing.is_empty() {
@@ -222,21 +291,38 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
             } else {
                 format!("  (after {})", waits.join(", "))
             };
+            let hit = cache
+                && task
+                    .cache_key
+                    .as_deref()
+                    .is_some_and(|k| crate::task_cache::lookup(k).is_some());
             say!(
-                "  {} {} {}{}",
+                "  {} {} {}{}{}",
                 "•".cyan(),
                 task.package.bright_white(),
                 task.command.dimmed(),
-                after.dimmed()
+                after.dimmed(),
+                if hit {
+                    " (cached)".green().to_string()
+                } else {
+                    String::new()
+                }
             );
         }
         tasks
             .iter()
-            .map(|_| task_runner::TaskOutcome {
+            .map(|task| task_runner::TaskOutcome {
                 status: TaskStatus::Planned,
                 exit_code: None,
                 duration: Duration::ZERO,
                 error: None,
+                cache: task.cache_key.as_deref().filter(|_| cache).map(|k| {
+                    if crate::task_cache::lookup(k).is_some() {
+                        task_runner::CacheStatus::Hit
+                    } else {
+                        task_runner::CacheStatus::Miss
+                    }
+                }),
             })
             .collect()
     } else if tasks.is_empty() {
@@ -246,13 +332,18 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
         let opts = RunOptions {
             concurrency,
             bail: args.bail,
+            cache,
         };
-        task_runner::execute(
+        let outcomes = task_runner::execute(
             &tasks,
             &binary,
             &task_runner::run_args(&manager, &script),
             &opts,
-        )
+        );
+        if cache {
+            crate::task_cache::prune(crate::task_cache::MAX_IDLE);
+        }
+        outcomes
     };
     let elapsed = start.elapsed();
 
@@ -262,7 +353,12 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
     };
     for o in &outcomes {
         match o.status {
-            TaskStatus::Success => summary.success += 1,
+            TaskStatus::Success => {
+                summary.success += 1;
+                if o.cache == Some(task_runner::CacheStatus::Hit) {
+                    summary.cached += 1;
+                }
+            }
             TaskStatus::Failed => summary.failed += 1,
             TaskStatus::Skipped => summary.skipped += 1,
             TaskStatus::Planned => {}
@@ -306,6 +402,8 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
                     exit_code: o.exit_code,
                     duration_ms: o.duration.as_millis() as u64,
                     error: o.error.clone(),
+                    cache: o.cache,
+                    cache_key: t.cache_key.clone().filter(|_| cache),
                 })
                 .collect(),
             missing_script: missing,
@@ -336,6 +434,9 @@ fn print_summary(
     say!();
     for (task, o) in tasks.iter().zip(outcomes) {
         let (mark, detail) = match o.status {
+            TaskStatus::Success if o.cache == Some(task_runner::CacheStatus::Hit) => {
+                ("✓".green(), "cached".to_string())
+            }
             TaskStatus::Success => ("✓".green(), format!("{:.1}s", o.duration.as_secs_f64())),
             TaskStatus::Failed => ("✗".red(), o.error.clone().unwrap_or_default()),
             TaskStatus::Skipped => ("○".yellow(), o.error.clone().unwrap_or_default()),
@@ -348,9 +449,15 @@ fn print_summary(
             detail.dimmed()
         );
     }
+    let cached = if summary.cached > 0 {
+        format!(" ({} cached)", summary.cached)
+    } else {
+        String::new()
+    };
     let line = format!(
-        "{} succeeded, {} failed, {} skipped in {:.1}s",
+        "{} succeeded{}, {} failed, {} skipped in {:.1}s",
         summary.success,
+        cached,
         summary.failed,
         summary.skipped,
         elapsed.as_secs_f64()

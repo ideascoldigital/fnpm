@@ -28,6 +28,7 @@ pub mod package_managers;
 pub mod release_age;
 pub mod report;
 pub mod security;
+pub mod task_cache;
 pub mod task_runner;
 pub mod ui;
 pub mod workspace;
@@ -160,6 +161,7 @@ fn run_command(command: Commands) -> Result<()> {
             parallel,
             no_bail,
             dry_run,
+            cache,
             affected,
             base,
             head,
@@ -173,6 +175,7 @@ fn run_command(command: Commands) -> Result<()> {
                         parallel,
                         bail: !no_bail,
                         dry_run,
+                        cache,
                         changes: workspace_cli::ChangeArgs {
                             affected,
                             base,
@@ -180,9 +183,15 @@ fn run_command(command: Commands) -> Result<()> {
                         },
                     },
                 )?
-            } else if parallel || no_bail || dry_run || concurrency.is_some() || head.is_some() {
+            } else if parallel
+                || no_bail
+                || dry_run
+                || cache
+                || concurrency.is_some()
+                || head.is_some()
+            {
                 return Err(anyhow!(
-                    "--concurrency, --parallel, --no-bail, --dry-run and --head need --recursive, --filter or --affected"
+                    "--concurrency, --parallel, --no-bail, --dry-run, --cache and --head need --recursive, --filter or --affected"
                 ));
             } else {
                 execute_run(script)?
@@ -573,6 +582,11 @@ enum Commands {
         no_bail: bool,
         #[arg(long = "dry-run", help = "Print the plan without running anything")]
         dry_run: bool,
+        #[arg(
+            long,
+            help = "Restore tasks whose inputs did not change from the local cache, and cache successful ones"
+        )]
+        cache: bool,
         #[arg(
             long,
             help = "Only packages changed since --base, and the packages that depend on them"

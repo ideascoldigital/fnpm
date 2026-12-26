@@ -178,6 +178,27 @@ impl Workspace {
         self.index.get(name).map(|&i| &self.packages[i])
     }
 
+    /// Other packages inside `name`'s directory, as paths relative to it
+    /// (every other package for a root member).
+    pub fn nested_paths(&self, name: &str) -> Vec<String> {
+        let Some(pkg) = self.get(name) else {
+            return Vec::new();
+        };
+        self.packages
+            .iter()
+            .filter(|p| p.name != pkg.name)
+            .filter_map(|p| {
+                if pkg.path == "." {
+                    Some(p.path.clone())
+                } else {
+                    p.path
+                        .strip_prefix(&format!("{}/", pkg.path))
+                        .map(str::to_string)
+                }
+            })
+            .collect()
+    }
+
     /// Names of the packages that depend directly on `name`, sorted.
     pub fn dependents(&self, name: &str) -> Vec<String> {
         self.packages

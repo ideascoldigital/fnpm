@@ -14,6 +14,7 @@ fnpm run test --filter web...    # web and everything it depends on
 fnpm run lint -r --parallel      # no ordering, everything at once
 fnpm run build -r --dry-run      # print the plan, run nothing
 fnpm run test --affected         # only what changed since main, and what depends on it
+fnpm run build -r --cache        # restore unchanged packages from the local cache
 ```
 
 None of these need `fnpm setup`.
@@ -151,6 +152,69 @@ History is needed to find the merge base: with `actions/checkout`, set
 - run: fnpm run test --affected
 ```
 
+## Task cache: `--cache`
+
+With `--cache`, a task whose inputs did not change since a successful run is
+not run again: fnpm restores the files it produced and replays its output.
+Caching is opt-in per run, so a `dev` server or a `deploy` is never skipped
+by accident.
+
+```bash
+fnpm run build -r --cache
+fnpm run build -r --cache --dry-run    # which tasks would come from the cache
+```
+
+**The key** is a SHA-256 of:
+
+- the package's files: everything git sees in its directory (tracked, or
+  untracked and not ignored), other workspace packages inside it excluded;
+- the same hash for every workspace package it depends on, directly or not,
+  so a change in `utils` re-runs `ui` and `web`;
+- the root files every package builds with (lockfiles, root `package.json`,
+  `tsconfig*.json`, `.npmrc`, `.nvmrc`, ...; see the affected list above);
+- the script and its command, the package manager, `node --version`, the OS
+  and the CPU architecture;
+- build-time environment variables: `NODE_ENV`, `BABEL_ENV` and anything
+  starting with `NEXT_PUBLIC_`, `VITE_`, `REACT_APP_`, `NUXT_PUBLIC_`,
+  `PUBLIC_`, `EXPO_PUBLIC_`, `GATSBY_` or `VUE_APP_` (values are hashed, never
+  stored).
+
+**The outputs** need no configuration: they are the files the task created or
+modified inside its package directory, found by comparing the directory
+before and after it ran (`node_modules`, `.git`, `.turbo`, `.nx`, `.fnpm` and
+`.next/cache` are left out). Only successful tasks are stored. On a hit the
+files are copied back over whatever is there; files the task would have
+deleted are not removed.
+
+**Where.** Entries live outside the repository, in `FNPM_CACHE_DIR` or the
+user cache directory: `~/Library/Caches/fnpm/tasks` (macOS),
+`$XDG_CACHE_HOME/fnpm/tasks` or `~/.cache/fnpm/tasks` (Linux),
+`%LOCALAPPDATA%\fnpm\tasks` (Windows). Entries not used for 7 days are
+removed at the end of a cached run; deleting the directory is always safe.
+
+**Keep outputs gitignored.** An output that git does not ignore (an
+untracked `dist/` without a `.gitignore` entry) is also an input, so the
+first cached run and the next one have different keys; it settles after one
+extra run, but it is better to ignore build outputs.
+
+With `--cache` and `--concurrency 1`, the task's output is piped (to record
+it) instead of attached to the terminal. Outside a git repository the cache
+is turned off with a warning and the tasks run normally.
+
+**In CI**, persist the directory between runs, keyed by the lockfile:
+
+```yaml
+- uses: actions/cache@v4
+  with:
+    path: ~/.cache/fnpm/tasks
+    key: fnpm-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+    restore-keys: fnpm-${{ runner.os }}-
+- run: fnpm run build --filter "...[origin/${{ github.base_ref }}]..." --cache
+```
+
+Combined with `...[ref]...`, the unchanged dependencies of affected packages
+come from the cache instead of being rebuilt.
+
 ## JSON (`--json`)
 
 `fnpm graph --json`:
@@ -207,6 +271,10 @@ History is needed to find the merge base: with `actions/checkout`, set
 ```
 
 `status` is `success`, `failed`, `skipped`, or `planned` with `--dry-run`.
+With `--cache`, each task adds `"cache": "hit"` (restored) or `"miss"` (ran;
+stored if it succeeded) and its `cache_key`, and `summary.cached` counts the
+hits. With `--dry-run --cache`, `cache` predicts whether the task would be
+restored.
 
 With `--affected` or a `[ref]` selector, both reports add `changes`, one entry
 per ref:
@@ -252,12 +320,17 @@ These keep monorepo support upgradable; new features follow them too:
 
 1. ~~Workspace graph and topological runner~~ (this page)
 2. ~~`--affected --base <ref>` and `[ref]` selectors~~
-3. Local task cache: hash of the package's tracked files, its dependencies'
-   hashes, the lockfile and the command; replay outputs and logs on a hit
+3. ~~Local task cache (`--cache`)~~
 4. Remote cache over HTTP
 5. Supply-chain audit per workspace package (`fnpm scan` across the monorepo)
 
 ## Known limits
+
+- The cache only captures outputs inside the task's package directory; a task
+  that writes elsewhere (`../../dist/apps/web`) is not restored completely.
+  Undeclared inputs outside the package and the root files (a sibling
+  directory read by a script, an environment variable not in the list above)
+  are not in the key.
 
 - Deno members are read from `deno.json` only (not `deno.jsonc`), and edges come
   from `package.json` dependencies only (not deno `imports`).

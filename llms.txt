@@ -62,6 +62,7 @@ src/
 ├── task_runner.rs       # Topological, concurrent script runner over the graph
 ├── affected.rs          # git diff since a ref → changed packages (--affected, [ref])
 ├── lockfile_diff.rs     # per-package impact of a pnpm/npm lockfile change
+├── task_cache.rs        # task cache: SHA-256 input keys, snapshot outputs, replay
 ├── workspace_cli.rs     # `fnpm run -r/--filter` and `fnpm graph` (human + JSON)
 ├── package_manager.rs   # Package manager trait + supply-chain gate
 └── package_managers/    # npm, yarn, pnpm, bun, deno
@@ -139,6 +140,7 @@ fnpm run <script>
 fnpm run <script> -r                 # monorepo: every package, dependencies first
 fnpm run <script> --filter web...    # monorepo: pnpm selector syntax
 fnpm run <script> --affected         # monorepo: changed since main + dependents
+fnpm run <script> -r --cache         # monorepo: restore unchanged tasks from the local cache
 fnpm graph --json                    # monorepo: packages, edges, order
 fnpm dlx <command>   # audited; hooks also audit npx, pnpx, bunx, dx, <pm> dlx, bun x
 

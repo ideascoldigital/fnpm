@@ -313,7 +313,7 @@ fn owner(ws: &Workspace, rel: &str) -> Option<String> {
 }
 
 /// A root-level file every package builds with.
-fn is_global(rel: &str) -> bool {
+pub fn is_global(rel: &str) -> bool {
     !rel.contains('/') && GLOBAL_FILES.iter().any(|g| glob_segment(g, rel))
 }
 

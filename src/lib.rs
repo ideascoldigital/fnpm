@@ -16,6 +16,7 @@ pub mod package_managers;
 pub mod release_age;
 pub mod report;
 pub mod security;
+pub mod task_cache;
 pub mod task_runner;
 pub mod ui;
 pub mod workspace;

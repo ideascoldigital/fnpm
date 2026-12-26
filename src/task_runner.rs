@@ -15,11 +15,12 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::output;
+use crate::task_cache::{self, LogLine};
 use crate::workspace::{topological_sort, Workspace};
 
 #[derive(Debug, Clone)]
@@ -31,6 +32,22 @@ pub struct Task {
     pub command: String,
     /// Indexes (into the plan) of the tasks this one waits for.
     pub depends_on: Vec<usize>,
+    /// The script name.
+    pub script: String,
+    /// Cache key, when the run uses the cache.
+    pub cache_key: Option<String>,
+    /// Other workspace packages inside this one's directory (relative to it),
+    /// left out of its inputs and outputs.
+    pub nested: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheStatus {
+    /// Restored from the cache instead of running.
+    Hit,
+    /// Ran (and, when it succeeded, was stored).
+    Miss,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -50,6 +67,8 @@ pub struct TaskOutcome {
     pub exit_code: Option<i32>,
     pub duration: Duration,
     pub error: Option<String>,
+    /// Set when the task had a cache key.
+    pub cache: Option<CacheStatus>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +76,8 @@ pub struct RunOptions {
     pub concurrency: usize,
     /// Stop starting tasks after the first failure (the default).
     pub bail: bool,
+    /// Restore and store tasks that have a `cache_key`.
+    pub cache: bool,
 }
 
 /// Plan `script` over `selected` packages. Packages without the script are
@@ -116,6 +137,9 @@ pub fn plan(
             dir: pkg.dir.clone(),
             command: pkg.scripts[script].clone(),
             depends_on,
+            script: script.to_string(),
+            cache_key: None,
+            nested: ws.nested_paths(name),
         });
     }
     Ok((tasks, missing))
@@ -137,13 +161,14 @@ pub fn execute(
 ) -> Vec<TaskOutcome> {
     let concurrency = opts.concurrency.max(1);
     // One task at a time keeps the terminal: the child inherits it, so
-    // colours, progress bars and prompts behave as when run by hand.
-    let inherit = concurrency == 1;
-    let force_color = !inherit
-        && !output::is_json()
+    // colours, progress bars and prompts behave as when run by hand. The
+    // cache needs the output, so it always pipes.
+    let inherit = concurrency == 1 && !opts.cache;
+    let force_color = !output::is_json()
         && std::io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none()
-        && std::env::var_os("FORCE_COLOR").is_none();
+        && std::env::var_os("FORCE_COLOR").is_none()
+        && !inherit;
     let width = tasks.iter().map(|t| t.package.len()).max().unwrap_or(0);
 
     let mut state: Vec<Option<TaskOutcome>> = vec![None; tasks.len()];
@@ -191,9 +216,22 @@ pub fn execute(
                 let binary = binary.to_string();
                 let args = args.to_vec();
                 let tx = tx.clone();
-                let prefix = prefix(&task.package, width, i);
+                let prefix = if concurrency == 1 {
+                    String::new()
+                } else {
+                    prefix(&task.package, width, i)
+                };
+                let cache = opts.cache;
                 thread::spawn(move || {
-                    let outcome = run_one(&task, &binary, &args, inherit, force_color, &prefix);
+                    let run = RunContext {
+                        binary: &binary,
+                        args: &args,
+                        inherit,
+                        force_color,
+                        prefix: &prefix,
+                        cache,
+                    };
+                    let outcome = run_one(&task, &run);
                     let _ = tx.send((i, outcome));
                 });
             }
@@ -222,7 +260,48 @@ fn skipped(reason: &str) -> TaskOutcome {
         exit_code: None,
         duration: Duration::ZERO,
         error: Some(reason.to_string()),
+        cache: None,
     }
+}
+
+struct RunContext<'a> {
+    binary: &'a str,
+    args: &'a [String],
+    inherit: bool,
+    force_color: bool,
+    prefix: &'a str,
+    cache: bool,
+}
+
+/// Restore `task` from the cache: its outputs, then its log. `None` when
+/// there is no usable entry.
+fn replay(task: &Task, key: &str, prefix: &str) -> Option<TaskOutcome> {
+    let start = Instant::now();
+    let hit = task_cache::lookup(key)?;
+    if let Err(e) = hit.restore(&task.dir) {
+        output::warn(format!(
+            "{}: cache entry not restored ({e}), running it",
+            task.package
+        ));
+        return None;
+    }
+    crate::say!(
+        "{} {} {} {}",
+        "▶".cyan().bold(),
+        task.package.bright_white().bold(),
+        task.command.dimmed(),
+        "(cached)".green()
+    );
+    for (is_err, line) in hit.log() {
+        print_line(prefix, is_err, &line);
+    }
+    Some(TaskOutcome {
+        status: TaskStatus::Success,
+        exit_code: Some(0),
+        duration: start.elapsed(),
+        error: None,
+        cache: Some(CacheStatus::Hit),
+    })
 }
 
 const PALETTE: [colored::Color; 6] = [
@@ -240,14 +319,58 @@ fn prefix(name: &str, width: usize, i: usize) -> String {
         .to_string()
 }
 
-fn run_one(
-    task: &Task,
-    binary: &str,
-    args: &[String],
-    inherit: bool,
-    force_color: bool,
-    prefix: &str,
-) -> TaskOutcome {
+fn run_one(task: &Task, run: &RunContext) -> TaskOutcome {
+    let key = task.cache_key.as_deref().filter(|_| run.cache);
+    if let Some(key) = key {
+        if let Some(outcome) = replay(task, key, run.prefix) {
+            return outcome;
+        }
+    }
+    let mut outcome = run_task(task, run, key.is_some());
+    if let Some(key) = key {
+        outcome.0.cache = Some(CacheStatus::Miss);
+        if outcome.0.status == TaskStatus::Success {
+            if let Some((before, started)) = outcome.2 {
+                let after = task_cache::snapshot(&task.dir, &task.nested);
+                let meta = task_cache::Meta {
+                    version: task_cache::CACHE_VERSION.to_string(),
+                    package: task.package.clone(),
+                    script: task.script.clone(),
+                    command: task.command.clone(),
+                    created: chrono::Utc::now().to_rfc3339(),
+                    duration_ms: outcome.0.duration.as_millis() as u64,
+                    files: task_cache::changed_files(&before, &after, started),
+                };
+                if let Err(e) = task_cache::store(key, &task.dir, &meta, &outcome.1) {
+                    output::warn(format!("{}: not cached ({e})", task.package));
+                }
+            }
+        }
+    }
+    outcome.0
+}
+
+type Captured = (
+    TaskOutcome,
+    Vec<LogLine>,
+    Option<(task_cache::Snapshot, SystemTime)>,
+);
+
+/// Run the task's script. With `capture`, also return its output and a
+/// snapshot of its directory taken just before it started.
+fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
+    let (binary, args, inherit, force_color, prefix) = (
+        run.binary,
+        run.args,
+        run.inherit,
+        run.force_color,
+        run.prefix,
+    );
+    let before = capture.then(|| {
+        let snap = task_cache::snapshot(&task.dir, &task.nested);
+        (snap, SystemTime::now())
+    });
+    let log: Arc<Mutex<Vec<LogLine>>> = Arc::new(Mutex::new(Vec::new()));
     let start = Instant::now();
     crate::say!(
         "{} {} {}",
@@ -272,12 +395,14 @@ fn run_one(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
-            return TaskOutcome {
+            let outcome = TaskOutcome {
                 status: TaskStatus::Failed,
                 exit_code: None,
                 duration: start.elapsed(),
                 error: Some(format!("cannot start {binary}: {e}")),
-            }
+                cache: None,
+            };
+            return (outcome, Vec::new(), None);
         }
     };
     let readers: Vec<_> = [
@@ -294,7 +419,8 @@ fn run_one(
     .flatten()
     .map(|(stream, is_err)| {
         let prefix = prefix.to_string();
-        thread::spawn(move || relay(stream, &prefix, is_err))
+        let sink = capture.then(|| Arc::clone(&log));
+        thread::spawn(move || relay(stream, &prefix, is_err, sink))
     })
     .collect();
     let status = child.wait();
@@ -303,12 +429,13 @@ fn run_one(
     }
 
     let duration = start.elapsed();
-    match status {
+    let outcome = match status {
         Ok(status) if status.success() => TaskOutcome {
             status: TaskStatus::Success,
             exit_code: status.code(),
             duration,
             error: None,
+            cache: None,
         },
         Ok(status) => TaskOutcome {
             status: TaskStatus::Failed,
@@ -318,19 +445,43 @@ fn run_one(
                 Some(code) => format!("exited with code {code}"),
                 None => "terminated by a signal".to_string(),
             }),
+            cache: None,
         },
         Err(e) => TaskOutcome {
             status: TaskStatus::Failed,
             exit_code: None,
             duration,
             error: Some(e.to_string()),
+            cache: None,
         },
+    };
+    let lines = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
+    (outcome, lines, before)
+}
+
+/// Print one line of a task's output, prefixed with the package when tasks
+/// run side by side. stdout goes where fnpm's human output goes (stderr in
+/// JSON mode).
+fn print_line(prefix: &str, is_err: bool, text: &str) {
+    let line = if prefix.is_empty() {
+        text.to_string()
+    } else {
+        format!("{prefix} {text}")
+    };
+    if is_err || output::is_json() {
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    } else {
+        let _ = writeln!(std::io::stdout().lock(), "{line}");
     }
 }
 
-/// Copy a child's stream line by line, each line prefixed with the package.
-/// stdout goes where fnpm's human output goes (stderr in JSON mode).
-fn relay(stream: Box<dyn Read + Send>, prefix: &str, is_err: bool) {
+/// Copy a child's stream line by line; with a `sink`, also record it.
+fn relay(
+    stream: Box<dyn Read + Send>,
+    prefix: &str,
+    is_err: bool,
+    sink: Option<Arc<Mutex<Vec<LogLine>>>>,
+) {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     loop {
@@ -340,10 +491,11 @@ fn relay(stream: Box<dyn Read + Send>, prefix: &str, is_err: bool) {
             Ok(_) => {
                 let text = String::from_utf8_lossy(&line);
                 let text = text.trim_end_matches(['\n', '\r']);
-                if is_err || output::is_json() {
-                    let _ = writeln!(std::io::stderr().lock(), "{prefix} {text}");
-                } else {
-                    let _ = writeln!(std::io::stdout().lock(), "{prefix} {text}");
+                print_line(prefix, is_err, text);
+                if let Some(sink) = &sink {
+                    if let Ok(mut log) = sink.lock() {
+                        log.push((is_err, text.to_string()));
+                    }
                 }
             }
         }
@@ -493,6 +645,9 @@ mod tests {
             dir: dir.to_path_buf(),
             command: String::new(),
             depends_on: deps,
+            script: "build".to_string(),
+            cache_key: None,
+            nested: Vec::new(),
         }
     }
 
@@ -527,6 +682,7 @@ mod tests {
         let opts = RunOptions {
             concurrency: 2,
             bail: true,
+            cache: false,
         };
         let out = execute(&tasks, "sh", &["run.sh".to_string()], &opts);
         assert_eq!(out[0].status, TaskStatus::Failed);
@@ -567,11 +723,68 @@ mod tests {
         let opts = RunOptions {
             concurrency: 4,
             bail: true,
+            cache: false,
         };
         let out = execute(&tasks, "sh", &["run.sh".to_string()], &opts);
         assert!(
             out.iter().all(|o| o.status == TaskStatus::Success),
             "{out:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn cached_tasks_restore_outputs_without_running() {
+        let cache = TempDir::new().unwrap();
+        std::env::set_var("FNPM_CACHE_DIR", cache.path());
+        let dir = TempDir::new().unwrap();
+        let count = dir.path().join("count");
+        let mut tasks = sh_plan(
+            dir.path(),
+            &[(
+                "lib",
+                &format!(
+                    "echo building; mkdir -p dist; echo out > dist/a.txt; echo run >> {}",
+                    count.display()
+                ),
+                vec![],
+            )],
+        );
+        tasks[0].cache_key = Some("ef".repeat(32));
+        let opts = RunOptions {
+            concurrency: 1,
+            bail: true,
+            cache: true,
+        };
+        let args = ["run.sh".to_string()];
+
+        let first = execute(&tasks, "sh", &args, &opts);
+        assert_eq!(first[0].status, TaskStatus::Success);
+        assert_eq!(first[0].cache, Some(CacheStatus::Miss));
+
+        fs::remove_dir_all(dir.path().join("lib/dist")).unwrap();
+        let second = execute(&tasks, "sh", &args, &opts);
+        assert_eq!(second[0].status, TaskStatus::Success);
+        assert_eq!(second[0].cache, Some(CacheStatus::Hit));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lib/dist/a.txt")).unwrap(),
+            "out\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&count).unwrap(),
+            "run\n",
+            "the second run came from the cache"
+        );
+
+        // Without --cache the key is ignored and the task runs.
+        let opts = RunOptions {
+            cache: false,
+            ..opts
+        };
+        let third = execute(&tasks, "sh", &args, &opts);
+        assert_eq!(third[0].cache, None);
+        assert_eq!(fs::read_to_string(&count).unwrap(), "run\nrun\n");
+        std::env::remove_var("FNPM_CACHE_DIR");
     }
 }

@@ -55,6 +55,7 @@ user before `fnpm allow`. See [CLAUDE_CODE.md](CLAUDE_CODE.md).
 | `--json` | all (global) | JSON result on stdout; implies non-interactive |
 | `--yes`, `-y` | all (global) | never prompt; decide by policy |
 | `--max-risk <level>` | `add`, `scan` | highest risk accepted without review: `safe`, `low` (default), `medium`, `high`, `critical` |
+| `--cache` | `run -r` | restore unchanged tasks from the local cache; tasks report `cache: hit/miss` |
 | `--dry-run` | `add`, `run -r` | `add`: audit only, install nothing; `run -r`: print the task plan, run nothing |
 | `--no-audit` | `add` | skip the audit (recorded as a warning) |
 
