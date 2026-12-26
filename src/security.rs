@@ -151,6 +151,14 @@ pub struct SecurityScanner {
     sandbox_install_args: Vec<String>,
 }
 
+/// An audit directory left behind for more than an hour. A directory
+/// modified after `now` (another fnpm running at the same moment, or clock
+/// skew) is never stale.
+fn is_stale_audit(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age > std::time::Duration::from_secs(3600))
+}
+
 impl SecurityScanner {
     pub fn new(package_manager: String) -> Result<Self> {
         // Cleanup old audit directories first (older than 1 hour)
@@ -179,28 +187,23 @@ impl SecurityScanner {
 
     /// Cleanup old audit directories that weren't properly removed
     fn cleanup_old_audits() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
         let temp_dir = std::env::temp_dir();
-        if let Ok(entries) = fs::read_dir(&temp_dir) {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-
-            for entry in entries.flatten() {
-                if let Ok(name) = entry.file_name().into_string() {
-                    if name.starts_with("fnpm-audit-") {
-                        // Remove if older than 1 hour
-                        if let Ok(metadata) = entry.metadata() {
-                            if let Ok(modified) = metadata.modified() {
-                                let age = modified.duration_since(UNIX_EPOCH).unwrap().as_secs();
-                                if now - age > 3600 {
-                                    let _ = fs::remove_dir_all(entry.path());
-                                }
-                            }
-                        }
-                    }
+        let Ok(entries) = fs::read_dir(&temp_dir) else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        for entry in entries.flatten() {
+            let is_audit = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("fnpm-audit-"));
+            if !is_audit {
+                continue;
+            }
+            let modified = entry.metadata().and_then(|m| m.modified());
+            if let Ok(modified) = modified {
+                if is_stale_audit(modified, now) {
+                    let _ = fs::remove_dir_all(entry.path());
                 }
             }
         }
@@ -2745,6 +2748,19 @@ mod tests {
         let scanner = SecurityScanner::new("no-such-manager".to_string()).unwrap();
         let result = scanner.scan_transitive_dependencies("left-pad", 2);
         assert!(result.is_err(), "root scan failure must be an error");
+    }
+
+    #[test]
+    fn stale_audits_are_over_an_hour_old_and_never_in_the_future() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        assert!(is_stale_audit(now - hour - Duration::from_secs(1), now));
+        assert!(!is_stale_audit(now - hour, now));
+        assert!(!is_stale_audit(now, now));
+        // Created by a concurrent run after `now` was taken: used to
+        // underflow `now - modified` and panic.
+        assert!(!is_stale_audit(now + Duration::from_secs(5), now));
     }
 
     fn empty_audit(name: &str) -> PackageAudit {
