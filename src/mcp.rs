@@ -30,7 +30,8 @@ const INSTRUCTIONS: &str = "fnpm installs JavaScript packages through npm/pnpm/y
 Review loop: (1) audit_package to scan without installing; (2) if the result is blocked, read summary.blocking and, for each of those packages, its findings (rule, file, line, snippet, context) and decide whether the behaviour is legitimate; \
 (3) only for packages you reviewed and judged safe, allow_package with name@exact-version and a concrete reason; (4) add_package to install, which is audited again. \
 A blocked result is not an error: never work around it by installing with another tool or by skipping the audit. \
-After install, use scan_installed to audit what the lockfile brought in. package_age tells how old a version is (minimum_release_age refuses fresh releases).";
+After install, use scan_installed to audit what the lockfile brought in. package_age tells how old a version is (minimum_release_age refuses fresh releases). \
+To isolate a dependency behind the project's own interface, adapt_package generates a port + adapter from how the code uses it; then read the generated files and reshape them toward the project's domain as its next_steps say.";
 
 // ---------------------------------------------------------------------------
 // Child process runner
@@ -273,6 +274,11 @@ impl<R: Runner> Server<R> {
                 ]
             }
             "list_allowed" => vec!["allow".to_string(), "--list".to_string()],
+            "adapt_package" => {
+                let package = required_str(args, "package")?;
+                validate_package_spec(package)?;
+                vec!["adapt".to_string(), "--".to_string(), package.to_string()]
+            }
             "package_age" => return self.package_age(args, &cwd),
             other => return Err(invalid_params(format!("unknown tool: {other}"))),
         };
@@ -376,6 +382,7 @@ pub fn tool_result_from_run(run: RunOutput) -> Value {
             let tail = stderr_tail(&run.stderr);
             let reason = report
                 .get("reason")
+                .or_else(|| report.get("error"))
                 .and_then(Value::as_str)
                 .unwrap_or("fnpm failed")
                 .to_string();
@@ -680,6 +687,21 @@ pub fn tool_definitions() -> Value {
             "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
         },
         {
+            "name": "adapt_package",
+            "title": "Generate an anti-corruption layer for a dependency",
+            "description": "Scan how the project's source files use a package (AST, no install needed) and write a port (interface with only the members used; TypeScript projects) plus an adapter backed by the package into adapter_dir (default src/adapters). Never overwrites: if any target file exists, nothing is written and isError is true with the conflict in error. The result lists usage, generated paths and importing_files. The generated code mirrors the package API one-to-one: follow next_steps to read it and reshape it toward the project's domain (domain names, cohesion, the project's own types), then point importing_files at the adapter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "package": { "type": "string", "description": "Package name as imported, e.g. axios or @scope/name. A version suffix is ignored." },
+                    "cwd": cwd_schema()
+                },
+                "required": ["package"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
             "name": "package_age",
             "title": "Check how old a package version is",
             "description": "Resolve a spec (dist-tag, exact version or range) on the npm registry and compare its publish date with the project's minimum_release_age. outcome: ok, too_new or unknown.",
@@ -867,6 +889,7 @@ mod tests {
                 "scan_installed",
                 "allow_package",
                 "list_allowed",
+                "adapt_package",
                 "package_age"
             ]
         );
@@ -878,6 +901,48 @@ mod tests {
         // No way to skip the audit over MCP.
         let add = tools.iter().find(|t| t["name"] == "add_package").unwrap();
         assert!(add["inputSchema"]["properties"].get("no_audit").is_none());
+    }
+
+    #[test]
+    fn adapt_runs_fnpm_adapt_with_json() {
+        let ok = r#"{"schema":"fnpm/v1","command":"adapt","ok":true,"package":"axios","generated":{"index":"src/adapters/axios/index.ts"},"next_steps":["Read ..."]}"#;
+        let fake = FakeRunner::answering(0, ok, "");
+        let reply = server(&fake)
+            .handle_message(&call("adapt_package", json!({ "package": "axios" })))
+            .unwrap();
+        assert_eq!(
+            fake.calls.borrow()[0].0,
+            vec!["adapt", "--json", "--yes", "--", "axios"]
+        );
+        assert_eq!(reply["result"]["isError"], false);
+        assert_eq!(reply["result"]["structuredContent"]["command"], "adapt");
+    }
+
+    #[test]
+    fn adapt_refusal_is_a_tool_error_naming_the_conflict() {
+        let refused = r#"{"schema":"fnpm/v1","command":"adapt","ok":false,"package":"axios","error":"src/adapters/axios/index.ts already exists"}"#;
+        let fake = FakeRunner::answering(1, refused, "");
+        let reply = server(&fake)
+            .handle_message(&call("adapt_package", json!({ "package": "axios" })))
+            .unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][1]["text"].as_str().unwrap();
+        assert!(text.contains("index.ts already exists"), "{text}");
+    }
+
+    #[test]
+    fn adapt_validates_the_package() {
+        let fake = FakeRunner::answering(0, "", "");
+        let s = server(&fake);
+        for bad in [
+            json!({}),
+            json!({ "package": "--ai" }),
+            json!({ "package": "a b" }),
+        ] {
+            let reply = s.handle_message(&call("adapt_package", bad)).unwrap();
+            assert_eq!(error_code(&reply), INVALID_PARAMS);
+        }
+        assert!(fake.calls.borrow().is_empty());
     }
 
     #[test]

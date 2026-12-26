@@ -156,6 +156,10 @@ Configure in `.fnpm/config.json` (all optional; set `enabled: true` to review on
 }
 ```
 
+### In Claude Code
+
+With the [Claude Code plugin](docs/CLAUDE_CODE.md) there is nothing to configure: ask Claude to wrap a dependency ("put axios behind our own interface"). The `fnpm-adapt` skill calls the `adapt_package` MCP tool, then Claude reviews the generated port and adapter with the same criteria, proposes domain names and types, and, once you agree, reshapes the layer and migrates the files that import the package. No Ollama needed. Other MCP clients get the same tool, and its result's `next_steps` say what to review.
+
 ## 🛡️ Security Auditing
 
 Every package (and its dependency tree) is scanned before installation:

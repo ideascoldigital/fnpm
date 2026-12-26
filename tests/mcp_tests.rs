@@ -180,3 +180,31 @@ fn cwd_argument_targets_another_project() {
     let server_config = fs::read_to_string(server_dir.path().join(".fnpm/config.json")).unwrap();
     assert!(!server_config.contains("@scope/pkg"));
 }
+
+#[test]
+fn adapt_package_generates_the_layer_and_says_what_to_review() {
+    let dir = project(r#"{"name":"t","version":"1.0.0"}"#);
+    fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/api.ts"),
+        "import axios from 'axios';\nexport const f = () => axios.get('/x');\n",
+    )
+    .unwrap();
+    let mut client = McpClient::start(&dir);
+
+    let result = client.call("adapt_package", json!({ "package": "axios" }));
+    assert_eq!(result["isError"], false, "{result}");
+    let doc = &result["structuredContent"];
+    assert_eq!(doc["command"], "adapt");
+    assert_eq!(doc["usage"]["default_members"], json!(["get"]));
+    let port = doc["generated"]["port"].as_str().unwrap();
+    assert!(dir.path().join(port).exists());
+    let steps = doc["next_steps"].as_array().unwrap();
+    assert!(steps.iter().any(|s| s.as_str().unwrap().contains("domain")));
+
+    // A second run must not overwrite what the agent may already have edited.
+    let again = client.call("adapt_package", json!({ "package": "axios" }));
+    assert_eq!(again["isError"], true, "{again}");
+    assert_eq!(again["structuredContent"]["ok"], false);
+}

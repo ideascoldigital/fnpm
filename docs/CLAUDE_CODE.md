@@ -2,12 +2,13 @@
 
 The `fnpm` Claude Code plugin makes the agent install JavaScript packages
 through fnpm's audit instead of calling npm, pnpm, yarn, bun or deno directly.
-It bundles three things:
+It bundles four things:
 
 | Part | What it does |
 |------|--------------|
-| MCP server | Runs `fnpm mcp`: the tools `audit_package`, `add_package`, `install`, `scan_installed`, `allow_package`, `list_allowed`, `package_age` ([MCP.md](MCP.md)) |
+| MCP server | Runs `fnpm mcp`: the tools `audit_package`, `add_package`, `install`, `scan_installed`, `allow_package`, `list_allowed`, `adapt_package`, `package_age` ([MCP.md](MCP.md)) |
 | Skill `fnpm` | Teaches the loop: audit, read the `fnpm/v1` report, stop and show the findings on a block, install |
+| Skill `fnpm-adapt` | Wraps a dependency in an anti-corruption layer: `adapt_package` generates the port + adapter, then Claude reviews and reshapes them toward your domain (no Ollama needed) |
 | `PreToolUse` hook | Denies direct installs in Bash and names the fnpm command to run instead; asks you before a security exception is recorded |
 
 The plugin calls the `fnpm` binary, so fnpm must be installed and on `PATH`,
@@ -98,9 +99,8 @@ MCP server only:
 claude mcp add fnpm -- fnpm mcp
 ```
 
-The skill: copy `plugins/fnpm/skills/fnpm/SKILL.md` to
-`.claude/skills/fnpm/SKILL.md` in a project, or `~/.claude/skills/fnpm/SKILL.md`
-for all projects.
+The skills: copy `plugins/fnpm/skills/fnpm/` (and `plugins/fnpm/skills/fnpm-adapt/`)
+to `.claude/skills/` in a project, or `~/.claude/skills/` for all projects.
 
 The hook, in `.claude/settings.json` (or `~/.claude/settings.json`):
 

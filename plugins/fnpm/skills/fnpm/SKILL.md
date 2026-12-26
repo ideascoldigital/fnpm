@@ -25,6 +25,7 @@ manager directly to install, add or update packages: no `npm install`,
    | `package_age` | publish age of a version vs `minimum_release_age` |
    | `list_allowed` | reviewed exceptions |
    | `allow_package` | record a reviewed exception (only with the user's OK, see below) |
+   | `adapt_package` | generate a port + adapter for a dependency (see the `fnpm-adapt` skill) |
 
 2. **CLI** otherwise. Always add `--json --yes`: one JSON document on stdout,
    progress on stderr, never a prompt.
