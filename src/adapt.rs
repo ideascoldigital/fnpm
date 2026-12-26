@@ -132,8 +132,10 @@ impl<'a> Visit<'a> for UsageVisitor<'a> {
                     // const { get, post } = require('axios')
                     BindingPattern::ObjectPattern(pattern) => {
                         for prop in &pattern.properties {
-                            if let Some(name) = prop.key.name() {
-                                self.named_members.insert(name.into_owned());
+                            if let Some(name) =
+                                prop.key.name().and_then(|n| n.as_str().map(str::to_string))
+                            {
+                                self.named_members.insert(name);
                             }
                         }
                     }

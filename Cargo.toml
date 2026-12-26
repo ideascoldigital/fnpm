@@ -31,17 +31,17 @@ indicatif = "0.18"
 console = "0.16"  # already in the tree via indicatif: terminal width, ANSI-aware text width
 regex = "1.12"
 chrono = { version = "0.4", features = ["serde"] }
-oxc_parser = "0.139"
-oxc_ast = "0.139"
-oxc_ast_visit = "0.139"
-oxc_span = "0.139"
-oxc_allocator = "0.139"
+oxc_parser = "0.164"
+oxc_ast = "0.164"
+oxc_ast_visit = "0.164"
+oxc_span = "0.164"
+oxc_allocator = "0.164"
 
 [dev-dependencies]
 tempfile = "3.27"
 assert_cmd = "2.2"
 predicates = "3.1"
-serial_test = "3.4"
+serial_test = "4.0"
 
 [build-dependencies]
 chrono = { version = "0.4", features = ["serde"] }
