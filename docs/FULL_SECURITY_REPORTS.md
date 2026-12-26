@@ -314,7 +314,7 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
       
       - name: Install fnpm
         run: curl -fsSL https://raw.githubusercontent.com/ideascoldigital/fnpm/main/install.sh | bash
