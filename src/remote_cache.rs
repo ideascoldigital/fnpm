@@ -187,8 +187,18 @@ impl RemoteCache {
             output::warn(format!("remote cache entry {key} is too large, skipped"));
             return None;
         }
-        match response.bytes() {
-            Ok(body) => Some(body.to_vec()),
+        // Bounded even when the server sends no Content-Length.
+        let mut body = Vec::new();
+        let read = std::io::Read::read_to_end(
+            &mut std::io::Read::take(response, MAX_ARTIFACT_BYTES + 1),
+            &mut body,
+        );
+        match read {
+            Ok(_) if body.len() as u64 > MAX_ARTIFACT_BYTES => {
+                output::warn(format!("remote cache entry {key} is too large, skipped"));
+                None
+            }
+            Ok(_) => Some(body),
             Err(e) => {
                 self.give_up(e);
                 None

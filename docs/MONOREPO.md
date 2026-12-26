@@ -265,8 +265,13 @@ anything is written.
 **Failures never fail the run.** If the server cannot be reached, or
 refuses the token, fnpm warns once and continues with the local cache. A
 server that refuses uploads (`401` / `403` on `PUT`) turns the rest of the
-run read-only. Artifacts over 1 GiB are not transferred. Artifacts are not
-compressed yet.
+run read-only. Artifacts over 1 GiB are not transferred.
+
+**Artifacts are compressed** with DEFLATE (pure Rust, nothing to install).
+The signature or hash covers the compressed bytes, so an artifact is
+verified before it is decompressed, and decompression stops at 4 GiB.
+Artifacts written by another fnpm format version are refused (a warning;
+the task runs and uploads a fresh one).
 
 ## JSON (`--json`)
 

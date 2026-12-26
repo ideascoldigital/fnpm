@@ -38,6 +38,8 @@ oxc_span = "0.164"
 oxc_allocator = "0.164"
 # Stable content hashes for the task cache keys (std's hasher is not stable across releases).
 sha2 = "0.10"
+# Compresses remote cache artifacts; pure-Rust backend (miniz_oxide), no C toolchain needed.
+flate2 = "1"
 
 [dev-dependencies]
 tempfile = "3.27"

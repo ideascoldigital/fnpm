@@ -43,7 +43,7 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 | `src/affected.rs` | Packages changed since a git ref (merge base → working tree or `--head`); root manifest/config changes affect every package |
 | `src/lockfile_diff.rs` | Per-package impact of a `pnpm-lock.yaml` / `package-lock.json` change (walks each importer's resolved tree; falls back to every package) |
 | `src/task_cache.rs` | `--cache`: SHA-256 task keys (package files via git, deps' hashes, root files, env), outputs = files the task wrote (snapshot diff), entries outside the repo |
-| `src/remote_cache.rs` | Remote cache client (Turborepo API, env-only config incl. `TURBO_*` fallback); never fails a run. Artifact format + SHA-256/HMAC trailer live in `task_cache.rs` (`pack`/`unpack`) |
+| `src/remote_cache.rs` | Remote cache client (Turborepo API, env-only config incl. `TURBO_*` fallback); never fails a run. Artifact format (DEFLATE via `flate2`, verified before inflating, bounded) + SHA-256/HMAC trailer live in `task_cache.rs` (`pack`/`unpack`) |
 | `src/task_runner.rs` | Runs a script over workspace packages in topological order with bounded concurrency |
 | `src/workspace_cli.rs` | `fnpm run -r/--filter` and `fnpm graph` commands (human + `fnpm/v1` JSON) |
 | `src/detector.rs` | Package manager detection via lockfiles |

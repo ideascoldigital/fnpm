@@ -434,16 +434,28 @@ fn write_entry(
 //
 // An entry travels to a remote cache as one artifact:
 //
-//   "FNPMART1" | signed: u8 | meta: u64 len + JSON | log: u64 len + bytes
+//   "FNPMART2" | signed: u8 | compression: u8 | payload | trailer: 32 bytes
+//
+// where the payload, raw-DEFLATE compressed (compression = 1) or stored as is
+// (0), is
+//
+//   meta: u64 len + JSON | log: u64 len + bytes
 //   | files: u32 count, then per file u64 len + path, u32 mode, u64 len + bytes
-//   | trailer: 32 bytes
 //
 // The trailer is HMAC-SHA256(signing key, cache key || everything before
-// it) when signed, else SHA-256(cache key || everything before it). Binding
-// the cache key means a valid artifact cannot be served under another key.
+// it) when signed, else SHA-256(cache key || everything before it). It covers
+// the compressed bytes, so an artifact is authenticated before anything is
+// decompressed. Binding the cache key means a valid artifact cannot be served
+// under another key.
 
-const ARTIFACT_MAGIC: &[u8; 8] = b"FNPMART1";
+const ARTIFACT_MAGIC: &[u8; 8] = b"FNPMART2";
+const HEADER_LEN: usize = 8 + 2;
 const TRAILER_LEN: usize = 32;
+const STORED: u8 = 0;
+const DEFLATE: u8 = 1;
+
+/// The largest payload an artifact may decompress to (a zip bomb stops here).
+pub const MAX_UNPACKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// HMAC-SHA256 (RFC 2104).
 pub fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
@@ -514,9 +526,8 @@ pub fn pack(key: &str, signing_key: Option<&[u8]>) -> Result<Vec<u8>> {
     let meta: Meta = serde_json::from_slice(&meta_bytes)?;
     let log = fs::read(dir.join("output.log")).unwrap_or_default();
 
-    let mut out = Vec::new();
-    out.extend_from_slice(ARTIFACT_MAGIC);
-    out.push(u8::from(signing_key.is_some()));
+    let mut payload = Vec::new();
+    let out = &mut payload;
     out.extend_from_slice(&(meta_bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(&meta_bytes);
     out.extend_from_slice(&(log.len() as u64).to_le_bytes());
@@ -532,9 +543,43 @@ pub fn pack(key: &str, signing_key: Option<&[u8]>) -> Result<Vec<u8>> {
         out.extend_from_slice(&(content.len() as u64).to_le_bytes());
         out.extend_from_slice(&content);
     }
-    let t = trailer(key, &out, signing_key);
-    out.extend_from_slice(&t);
-    Ok(out)
+
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &payload)?;
+    Ok(seal(key, signing_key, DEFLATE, &encoder.finish()?))
+}
+
+/// Frame an (already compressed) payload: header, payload, trailer.
+fn seal(key: &str, signing_key: Option<&[u8]>, compression: u8, payload: &[u8]) -> Vec<u8> {
+    let mut artifact = Vec::with_capacity(HEADER_LEN + payload.len() + TRAILER_LEN);
+    artifact.extend_from_slice(ARTIFACT_MAGIC);
+    artifact.push(u8::from(signing_key.is_some()));
+    artifact.push(compression);
+    artifact.extend_from_slice(payload);
+    let t = trailer(key, &artifact, signing_key);
+    artifact.extend_from_slice(&t);
+    artifact
+}
+
+/// Decompress an authenticated payload, refusing to grow past `limit` bytes.
+fn decompress(compression: u8, data: &[u8], limit: u64) -> Result<std::borrow::Cow<'_, [u8]>> {
+    match compression {
+        STORED => Ok(std::borrow::Cow::Borrowed(data)),
+        DEFLATE => {
+            use std::io::Read;
+            let mut out = Vec::new();
+            flate2::read::DeflateDecoder::new(data)
+                .take(limit + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| anyhow!("cannot decompress artifact: {e}"))?;
+            if out.len() as u64 > limit {
+                bail!("artifact decompresses to more than {limit} bytes");
+            }
+            Ok(std::borrow::Cow::Owned(out))
+        }
+        other => bail!("unknown artifact compression {other}"),
+    }
 }
 
 /// A bounds-checked reader over an artifact: malformed input is an error,
@@ -572,10 +617,10 @@ impl<'a> Reader<'a> {
 /// With a `signing_key`, only artifacts signed with it are accepted; without
 /// one, signed artifacts cannot be checked and are refused.
 pub fn unpack(key: &str, artifact: &[u8], signing_key: Option<&[u8]>) -> Result<()> {
-    if artifact.len() < ARTIFACT_MAGIC.len() + 1 + TRAILER_LEN
+    if artifact.len() < HEADER_LEN + TRAILER_LEN
         || &artifact[..ARTIFACT_MAGIC.len()] != ARTIFACT_MAGIC
     {
-        bail!("not an fnpm cache artifact");
+        bail!("not an fnpm cache artifact (or one from another fnpm version)");
     }
     let (body, given) = artifact.split_at(artifact.len() - TRAILER_LEN);
     let signed = body[ARTIFACT_MAGIC.len()] == 1;
@@ -594,9 +639,15 @@ pub fn unpack(key: &str, artifact: &[u8], signing_key: Option<&[u8]>) -> Result<
         });
     }
 
+    // Authenticated: only now is the payload decompressed and parsed.
+    let payload = decompress(
+        body[ARTIFACT_MAGIC.len() + 1],
+        &body[HEADER_LEN..],
+        MAX_UNPACKED_BYTES,
+    )?;
     let mut r = Reader {
-        bytes: body,
-        pos: ARTIFACT_MAGIC.len() + 1,
+        bytes: &payload,
+        pos: 0,
     };
     let meta: Meta = serde_json::from_slice(r.chunk()?)?;
     if meta.version != CACHE_VERSION {
@@ -897,5 +948,80 @@ mod tests {
             std::env::set_var("FNPM_CACHE_DIR", local.path());
         }
         std::env::remove_var("FNPM_CACHE_DIR");
+    }
+
+    fn deflate(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut e, data).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn artifacts_are_compressed_and_framed() {
+        let local = TempDir::new().unwrap();
+        std::env::set_var("FNPM_CACHE_DIR", local.path());
+        let key = "56".repeat(32);
+        let pkg = TempDir::new().unwrap();
+        let big = "export const answer = 42;\n".repeat(20_000);
+        fs::write(pkg.path().join("bundle.js"), &big).unwrap();
+        let meta = Meta {
+            version: CACHE_VERSION.to_string(),
+            package: "ui".into(),
+            script: "build".into(),
+            command: "esbuild".into(),
+            created: "now".into(),
+            duration_ms: 5,
+            files: vec!["bundle.js".into()],
+        };
+        store(&key, pkg.path(), &meta, &[]).unwrap();
+
+        let artifact = pack(&key, None).unwrap();
+        assert_eq!(&artifact[..8], ARTIFACT_MAGIC);
+        assert_eq!(artifact[9], DEFLATE);
+        assert!(
+            artifact.len() < big.len() / 20,
+            "{} bytes for {} of repetitive source",
+            artifact.len(),
+            big.len()
+        );
+
+        // An authenticated artifact with an unknown compression is refused.
+        let inner = &artifact[HEADER_LEN..artifact.len() - TRAILER_LEN];
+        let unknown = seal(&key, None, 7, inner);
+        let err = unpack(&key, &unknown, None).unwrap_err().to_string();
+        assert!(err.contains("unknown artifact compression"), "{err}");
+
+        // Old-format artifacts are not read.
+        let mut old = artifact.clone();
+        old[7] = b'1';
+        assert!(unpack(&key, &old, None).is_err());
+
+        // Stored (uncompressed) payloads still unpack.
+        let stored = decompress(DEFLATE, inner, MAX_UNPACKED_BYTES)
+            .unwrap()
+            .into_owned();
+        let other = TempDir::new().unwrap();
+        std::env::set_var("FNPM_CACHE_DIR", other.path());
+        unpack(&key, &seal(&key, None, STORED, &stored), None).unwrap();
+        let target = TempDir::new().unwrap();
+        lookup(&key).unwrap().restore(target.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.path().join("bundle.js")).unwrap(),
+            big
+        );
+        std::env::remove_var("FNPM_CACHE_DIR");
+    }
+
+    #[test]
+    fn decompression_is_bounded() {
+        let bomb = deflate(&vec![0u8; 1 << 20]);
+        assert!(bomb.len() < 2048);
+        let err = decompress(DEFLATE, &bomb, 64 * 1024)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("more than"), "{err}");
+        assert_eq!(decompress(DEFLATE, &bomb, 1 << 20).unwrap().len(), 1 << 20);
+        assert!(decompress(DEFLATE, b"not deflate at all", 1024).is_err());
     }
 }
