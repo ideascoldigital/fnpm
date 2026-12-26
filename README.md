@@ -237,7 +237,7 @@ In Claude Code, the `fnpm` plugin bundles the MCP server, a skill for the audit 
 
 ## 🛠️ Development
 
-Requires Rust 1.70.0+ and Git.
+Requires Rust 1.98+ (the `oxc` parser's minimum) and Git.
 
 ```bash
 git clone https://github.com/ideascoldigital/fnpm.git

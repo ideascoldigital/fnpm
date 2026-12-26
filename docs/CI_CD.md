@@ -14,7 +14,7 @@ Runs on every push and pull request to `main` and `develop` branches.
 - **Lints**: Code formatting and clippy checks
 - **Security**: Security audit with cargo-audit
 - **Coverage**: Code coverage reporting with codecov
-- **MSRV**: Minimum Supported Rust Version check (1.70.0)
+- **MSRV**: Minimum Supported Rust Version check. Note: `rust-toolchain.toml` pins `stable`, so this job checks stable, not an older toolchain. The real minimum is Rust 1.98, set by the `oxc` crates.
 
 ### 2. Quality Assurance (`.github/workflows/quality.yml`)
 

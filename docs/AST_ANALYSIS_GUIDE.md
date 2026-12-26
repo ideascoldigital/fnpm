@@ -46,8 +46,11 @@ serde_yaml = "0.9"
 # To parse Dockerfiles
 dockerfile-parser = "0.7"
 # To parse JavaScript (scripts)
-swc_ecma_parser = "0.145"
-swc_ecma_ast = "0.114"
+oxc_parser = "0.164"
+oxc_ast = "0.164"
+oxc_ast_visit = "0.164"
+oxc_allocator = "0.164"
+oxc_span = "0.164"
 ```
 
 ### Step 2: Create AST module
@@ -622,7 +625,7 @@ pub fn cmd_doctor_ast() -> Result<()> {
 
 ## 🎓 Additional Resources
 
-- [SWC Parser](https://swc.rs/) - JavaScript/TypeScript parser
+- [oxc](https://oxc.rs/) - JavaScript/TypeScript parser used by fnpm
 - [serde_json docs](https://docs.serde.rs/serde_json/)
 - [dockerfile-parser](https://docs.rs/dockerfile-parser/)
 - [Node.js Corepack](https://nodejs.org/api/corepack.html) - packageManager field

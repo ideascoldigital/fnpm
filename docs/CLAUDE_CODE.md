@@ -69,8 +69,11 @@ How commands are read:
 - Global options before the subcommand are understood:
   `pnpm --filter web add x`, `npm -w web i x`, `yarn workspace web add x`.
 - Not denied: `npm run`, `npm test`, `npm exec`, `npx`, `pnpm dlx`, `yarn dlx`,
-  `bunx` (fnpm has no audited replacement for one-off executables yet), any
-  `--help`/`--version`, and anything that is not npm/pnpm/yarn/bun/deno.
+  `bunx`, any `--help`/`--version`, and anything that is not
+  npm/pnpm/yarn/bun/deno. One-off executables are audited elsewhere:
+  `fnpm dlx` always audits, and in a shell with fnpm's hooks on `PATH`
+  (`fnpm setup`) so do `npx`, `pnpx`, `bunx`, `dx`, `<pm> dlx` and `bun x`
+  (see [HOOKS.md](HOOKS.md)). Without the hooks those run unaudited.
 
 The hook is a guardrail against habit, not a sandbox. It cannot see installs
 hidden in a script (`./setup.sh`, `make install`), a variable (`$PM add x`),

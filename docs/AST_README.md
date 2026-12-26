@@ -158,7 +158,7 @@ fnpm doctor --ast-analysis
 
 - [serde_json documentation](https://docs.serde.rs/serde_json/)
 - [Node.js packageManager field](https://nodejs.org/api/packages.html#packagemanager)
-- [SWC Parser](https://swc.rs/) - Advanced JS/TS parsing
+- [oxc](https://oxc.rs/) - JS/TS parser used by fnpm
 - [dockerfile-parser crate](https://docs.rs/dockerfile-parser/)
 
 ## ⏱️ Time Estimates

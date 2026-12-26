@@ -144,7 +144,7 @@ fnpm hooks remove
 ## Development
 
 ### Prerequisites
-- Rust 1.70.0 or later
+- Rust 1.98 or later (the `oxc` parser's minimum)
 - Git
 
 ### Common Tasks

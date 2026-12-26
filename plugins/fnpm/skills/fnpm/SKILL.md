@@ -101,8 +101,12 @@ asked whether a project is safe, run `fnpm scan --json` (or
 `scan_installed`). `scan` exits 2 only when `--max-risk` is given, so read
 `summary.blocking` and `packages[].risk_level` rather than the exit code.
 
-## Not covered
+## One-off executables
 
-`npx`, `pnpm dlx`, `yarn dlx`, `bunx` and `fnpm dlx` run packages without an
-audit. Prefer a devDependency installed with `fnpm add -D` and run it with
-`npm exec` / `pnpm exec`, or tell the user the one-off command is unaudited.
+`fnpm dlx <cmd> [args]` audits the package the executor would fetch (release
+age, dependency audit, risk policy) before running it, and exits 2 when it
+refuses, including for git, URL and tarball specs. In a shell with fnpm's
+hooks on `PATH` (`fnpm setup`), `npx`, `pnpx`, `bunx`, `dx`, `pnpm dlx`,
+`yarn dlx` and `bun x` are audited the same way. Without the hooks they run
+unaudited: use `fnpm dlx` instead, or a devDependency added with
+`fnpm add -D` and run with `npm exec` / `pnpm exec`.
