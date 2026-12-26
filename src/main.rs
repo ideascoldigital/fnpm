@@ -1596,14 +1596,39 @@ fn offer_adapter_layer(config: &Config, packages: &[String], forced: bool, inter
     }
 }
 
-/// `fnpm adapt <pkg>`: scan project usage and generate a port + adapter.
+/// `fnpm adapt <pkg>`: scan how the project uses a package and generate a
+/// port + adapter for it. With `--json`, stdout carries one `fnpm/v1`
+/// document (also on failure, with `ok: false`); the human text goes to stderr.
 fn execute_adapt(package_spec: &str, ai_requested: bool) -> Result<()> {
+    let result = adapt_layer(package_spec, ai_requested);
+    if output::is_json() {
+        let doc = match &result {
+            Ok(doc) => doc.clone(),
+            Err(e) => serde_json::json!({
+                "schema": report::SCHEMA,
+                "command": "adapt",
+                "ok": false,
+                "package": adapter::package_name_from_spec(package_spec),
+                "error": format!("{e:#}"),
+            }),
+        };
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    }
+    result.map(|_| ())
+}
+
+/// A path under the project root as the user would type it (`src/x.ts`).
+fn project_relative(path: &Path) -> String {
+    path.strip_prefix(".").unwrap_or(path).display().to_string()
+}
+
+fn adapt_layer(package_spec: &str, ai_requested: bool) -> Result<serde_json::Value> {
     let config = Config::load()?;
     let adapter_dir = config.get_adapter_dir();
     let package_name = adapter::package_name_from_spec(package_spec);
     let root = Path::new(".");
 
-    println!(
+    say!(
         "{} {}",
         "🔍 Scanning project for usage of".bright_cyan().bold(),
         format!("'{package_name}'").bright_white()
@@ -1611,30 +1636,53 @@ fn execute_adapt(package_spec: &str, ai_requested: bool) -> Result<()> {
 
     let report = adapt::scan_usage(root, adapter_dir, package_name)?;
 
-    println!(
+    say!(
         "   {} {} {}",
         "Files scanned:".bright_black(),
         report.files_scanned.to_string().bright_white(),
         format!("({} import the package)", report.importing_files.len()).bright_black()
     );
 
+    let mut doc = serde_json::json!({
+        "schema": report::SCHEMA,
+        "command": "adapt",
+        "ok": true,
+        "package": package_name,
+        "adapter_dir": adapter_dir,
+        "files_scanned": report.files_scanned,
+        "importing_files": report
+            .importing_files
+            .iter()
+            .map(|p| project_relative(p))
+            .collect::<Vec<_>>(),
+        "usage": {
+            "default_called": report.default_called,
+            "default_members": report.default_members,
+            "named_members": report.named_members,
+        },
+        "generated": null,
+        "ai_review": null,
+    });
+
     if !report.has_usage() {
-        println!(
+        say!(
             "\n{}",
-            "No usage found. Install the package, use it in your code, then re-run 'fnpm adapt'."
-                .yellow()
+            format!(
+                "No usage found. Import '{package_name}' in your source files (the scan reads your code, not node_modules), then re-run 'fnpm adapt'."
+            )
+            .yellow()
         );
-        return Ok(());
+        return Ok(doc);
     }
 
     if report.default_called {
-        println!(
+        say!(
             "   {}",
             "Package is called directly as a function".bright_black()
         );
     }
     if !report.default_members.is_empty() {
-        println!(
+        say!(
             "   {} {}",
             "Default export members:".bright_black(),
             report
@@ -1647,7 +1695,7 @@ fn execute_adapt(package_spec: &str, ai_requested: bool) -> Result<()> {
         );
     }
     if !report.named_members.is_empty() {
-        println!(
+        say!(
             "   {} {}",
             "Named exports:".bright_black(),
             report
@@ -1661,42 +1709,47 @@ fn execute_adapt(package_spec: &str, ai_requested: bool) -> Result<()> {
     }
 
     let layer = adapt::generate_port_and_adapter(root, adapter_dir, package_spec, &report)?;
+    doc["generated"] = serde_json::json!({
+        "port": layer.port_path.as_deref().map(project_relative),
+        "adapter": project_relative(&layer.adapter_path),
+        "index": project_relative(&layer.index_path),
+    });
 
-    println!(
+    say!(
         "\n{}",
         "🧱 Anti-corruption layer created:".bright_green().bold()
     );
     if let Some(port) = &layer.port_path {
-        println!("   {}", port.display().to_string().bright_white());
+        say!("   {}", port.display().to_string().bright_white());
     }
-    println!(
+    say!(
         "   {}",
         layer.adapter_path.display().to_string().bright_white()
     );
-    println!(
+    say!(
         "   {}",
         layer.index_path.display().to_string().bright_white()
     );
 
-    println!(
+    say!(
         "\n{}",
         "Next step: import from the adapter directory instead of the package,".bright_black()
     );
-    println!(
+    say!(
         "{}",
         "then reshape the port toward your domain (rename members, own types).".bright_black()
     );
 
     if !report.importing_files.is_empty() {
-        println!(
+        say!(
             "\n{}",
             "Files currently importing the package directly:".bright_black()
         );
         for file in report.importing_files.iter().take(20) {
-            println!("   {}", file.display().to_string().bright_white());
+            say!("   {}", file.display().to_string().bright_white());
         }
         if report.importing_files.len() > 20 {
-            println!(
+            say!(
                 "   {} more...",
                 (report.importing_files.len() - 20)
                     .to_string()
@@ -1706,15 +1759,20 @@ fn execute_adapt(package_spec: &str, ai_requested: bool) -> Result<()> {
     }
 
     if ai_requested || config.get_ai().enabled {
-        run_ai_review(&config, package_name, &layer);
+        doc["ai_review"] = run_ai_review(&config, package_name, &layer);
     }
 
-    Ok(())
+    Ok(doc)
 }
 
 /// Review the generated layer with the configured local model. Advisory
 /// only: any failure is reported as a warning and never fails the command.
-fn run_ai_review(config: &Config, package_name: &str, layer: &adapt::GeneratedLayer) {
+/// Returns the outcome for the JSON document.
+fn run_ai_review(
+    config: &Config,
+    package_name: &str,
+    layer: &adapt::GeneratedLayer,
+) -> serde_json::Value {
     let ai = config.get_ai();
 
     let mut files = Vec::new();
@@ -1730,7 +1788,7 @@ fn run_ai_review(config: &Config, package_name: &str, layer: &adapt::GeneratedLa
         }
     }
 
-    println!(
+    say!(
         "\n{} {}",
         "🤖 Asking".bright_cyan().bold(),
         format!("{} ({}) for an advisory review...", ai.model, ai.url).bright_white()
@@ -1738,17 +1796,18 @@ fn run_ai_review(config: &Config, package_name: &str, layer: &adapt::GeneratedLa
 
     match ai_review::review_layer(ai, package_name, &files) {
         Ok(review) => {
-            println!(
+            say!(
                 "\n{}",
                 "AI suggestions (advisory only):".bright_green().bold()
             );
             for line in review.lines() {
-                println!("   {line}");
+                say!("   {line}");
             }
+            serde_json::json!({ "status": "ok", "model": ai.model, "suggestions": review })
         }
         Err(e) => {
-            println!("   {} {}", "⚠️  AI review skipped:".yellow(), e);
-            println!(
+            say!("   {} {}", "⚠️  AI review skipped:".yellow(), e);
+            say!(
                 "   {}",
                 format!(
                     "Is Ollama running? Try: ollama serve && ollama pull {}",
@@ -1756,6 +1815,7 @@ fn run_ai_review(config: &Config, package_name: &str, layer: &adapt::GeneratedLa
                 )
                 .bright_black()
             );
+            serde_json::json!({ "status": "skipped", "model": ai.model, "error": format!("{e:#}") })
         }
     }
 }

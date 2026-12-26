@@ -136,6 +136,31 @@ empty.
 the supply-chain gate (release age, exotic specifiers). Run `fnpm scan --json`
 afterwards to audit what landed in `node_modules`.
 
+`fnpm adapt <pkg> --json` prints its own document under the same schema:
+
+```jsonc
+{
+  "schema": "fnpm/v1",
+  "command": "adapt",
+  "ok": true,
+  "package": "axios",
+  "adapter_dir": "src/adapters",
+  "files_scanned": 12,
+  "importing_files": ["src/api.ts"],
+  "usage": { "default_called": false, "default_members": ["get"], "named_members": [] },
+  "generated": {                      // null when no usage was found
+    "port": "src/adapters/axios/axios.port.ts",   // null in JavaScript projects
+    "adapter": "src/adapters/axios/axios.adapter.ts",
+    "index": "src/adapters/axios/index.ts"
+  },
+  "ai_review": null                   // or { "status": "ok" | "skipped", "model", "suggestions" | "error" }
+}
+```
+
+On failure it prints `{ "schema", "command": "adapt", "ok": false, "package",
+"error" }` and exits 1. It never overwrites: if any target file exists (for
+example a barrel from `fnpm add --adapter`), nothing is written.
+
 ## What each package manager enforces
 
 `minimum_release_age` (default 1440 minutes) refuses versions published too

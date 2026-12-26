@@ -235,3 +235,88 @@ fn scan_reports_files_the_parser_cannot_read() {
     assert!(rules.contains(&"system_command_execution"), "{rules:?}");
     assert!(evil["risk_score"].as_u64().unwrap() > 0);
 }
+
+fn write(dir: &TempDir, rel: &str, contents: &str) {
+    let path = dir.path().join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+#[test]
+#[serial]
+fn adapt_json_is_one_document_and_human_text_goes_to_stderr() {
+    let dir = project(r#"{"name":"t","version":"1.0.0"}"#);
+    fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
+    write(
+        &dir,
+        "src/api.ts",
+        "import axios from 'axios';\nexport const f = () => axios.get('/x');\n",
+    );
+
+    let output = fnpm(&dir)
+        .args(["adapt", "axios", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let doc = stdout_json(&output);
+    assert_eq!(doc["schema"], "fnpm/v1");
+    assert_eq!(doc["command"], "adapt");
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["package"], "axios");
+    assert_eq!(doc["usage"]["default_members"], serde_json::json!(["get"]));
+    assert_eq!(doc["importing_files"], serde_json::json!(["src/api.ts"]));
+    let index = doc["generated"]["index"].as_str().unwrap();
+    assert!(index.ends_with("axios/index.ts"), "{index}");
+    assert!(dir.path().join(index).exists());
+    assert!(doc["ai_review"].is_null());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Anti-corruption layer created"));
+}
+
+#[test]
+#[serial]
+fn adapt_json_without_usage_reports_nothing_generated() {
+    let dir = project(r#"{"name":"t","version":"1.0.0"}"#);
+    write(&dir, "src/a.js", "console.log(1);\n");
+
+    let output = fnpm(&dir)
+        .args(["adapt", "axios", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let doc = stdout_json(&output);
+    assert_eq!(doc["ok"], true);
+    assert!(doc["generated"].is_null());
+}
+
+#[test]
+#[serial]
+fn adapt_refusal_writes_nothing_and_reports_ok_false() {
+    let dir = project(r#"{"name":"t","version":"1.0.0"}"#);
+    fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
+    write(
+        &dir,
+        "src/api.ts",
+        "import axios from 'axios';\naxios.get('/x');\n",
+    );
+    // A barrel from `fnpm add --adapter` already sits at the index path.
+    let adapters = dir.path().join("src/adapters/axios");
+    write(
+        &dir,
+        "src/adapters/axios/index.ts",
+        "export * from 'axios';\n",
+    );
+
+    let output = fnpm(&dir)
+        .args(["adapt", "axios", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let doc = stdout_json(&output);
+    assert_eq!(doc["ok"], false);
+    assert!(doc["error"]
+        .as_str()
+        .unwrap()
+        .contains("nothing was written"));
+    assert!(!adapters.join("axios.port.ts").exists());
+    assert!(!adapters.join("axios.adapter.ts").exists());
+}
