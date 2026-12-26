@@ -8,6 +8,7 @@ use std::process::Command;
 
 pub mod adapt;
 pub mod adapter;
+pub mod affected;
 pub mod agent_hook;
 pub mod ai_review;
 pub mod ast_analyzer;
@@ -158,8 +159,11 @@ fn run_command(command: Commands) -> Result<()> {
             parallel,
             no_bail,
             dry_run,
+            affected,
+            base,
+            head,
         } => {
-            if recursive || !filter.is_empty() {
+            if recursive || affected || !filter.is_empty() {
                 workspace_cli::run(
                     script,
                     workspace_cli::RunArgs {
@@ -168,17 +172,34 @@ fn run_command(command: Commands) -> Result<()> {
                         parallel,
                         bail: !no_bail,
                         dry_run,
+                        changes: workspace_cli::ChangeArgs {
+                            affected,
+                            base,
+                            head,
+                        },
                     },
                 )?
-            } else if parallel || no_bail || dry_run || concurrency.is_some() {
+            } else if parallel || no_bail || dry_run || concurrency.is_some() || head.is_some() {
                 return Err(anyhow!(
-                    "--concurrency, --parallel, --no-bail and --dry-run need --recursive or --filter"
+                    "--concurrency, --parallel, --no-bail, --dry-run and --head need --recursive, --filter or --affected"
                 ));
             } else {
                 execute_run(script)?
             }
         }
-        Commands::Graph { filter } => workspace_cli::graph(filter)?,
+        Commands::Graph {
+            filter,
+            affected,
+            base,
+            head,
+        } => workspace_cli::graph(
+            filter,
+            workspace_cli::ChangeArgs {
+                affected,
+                base,
+                head,
+            },
+        )?,
         Commands::List { package } => execute_list(package)?,
         Commands::Update { package } => execute_update(package)?,
         Commands::Clean => execute_clean()?,
@@ -551,6 +572,24 @@ enum Commands {
         no_bail: bool,
         #[arg(long = "dry-run", help = "Print the plan without running anything")]
         dry_run: bool,
+        #[arg(
+            long,
+            help = "Only packages changed since --base, and the packages that depend on them"
+        )]
+        affected: bool,
+        #[arg(
+            long,
+            value_name = "REF",
+            requires = "affected",
+            help = "Git ref --affected compares with (default: the PR target on GitHub Actions, else main/master)"
+        )]
+        base: Option<String>,
+        #[arg(
+            long,
+            value_name = "REF",
+            help = "Compare --affected and [ref] selectors with this commit instead of the working tree"
+        )]
+        head: Option<String>,
     },
     /// Show the workspace packages and how they depend on each other
     #[command(
@@ -565,6 +604,24 @@ enum Commands {
             help = "Only these packages (same syntax as fnpm run --filter); repeatable"
         )]
         filter: Vec<String>,
+        #[arg(
+            long,
+            help = "Only packages changed since --base, and the packages that depend on them"
+        )]
+        affected: bool,
+        #[arg(
+            long,
+            value_name = "REF",
+            requires = "affected",
+            help = "Git ref --affected compares with (default: the PR target on GitHub Actions, else main/master)"
+        )]
+        base: Option<String>,
+        #[arg(
+            long,
+            value_name = "REF",
+            help = "Compare --affected and [ref] selectors with this commit instead of the working tree"
+        )]
+        head: Option<String>,
     },
     /// List installed packages
     #[command(about = "List installed packages", name = "list", alias = "ls")]

@@ -227,5 +227,173 @@ fn workspace_flags_outside_a_monorepo_are_an_error() {
         .args(["run", "build", "--dry-run"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("need --recursive or --filter"));
+        .stderr(predicates::str::contains(
+            "need --recursive, --filter or --affected",
+        ));
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// The monorepo committed on `main`, then on a `feature` branch.
+fn git_monorepo() -> Option<TempDir> {
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("git not found, skipping");
+        return None;
+    }
+    let dir = monorepo(SLOW_UI_BUILD);
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["config", "user.name", "test"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    Some(dir)
+}
+
+fn planned(report: &Value) -> Vec<String> {
+    report["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["package"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn affected_runs_changed_packages_and_their_dependents() {
+    let Some(dir) = git_monorepo() else { return };
+    fs::write(dir.path().join("packages/ui/index.js"), "export {}\n").unwrap();
+    let output = fnpm(dir.path())
+        .env_remove("GITHUB_BASE_REF")
+        .args(["run", "build", "--affected", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(planned(&report), vec!["@acme/ui", "web"]);
+    let changes = &report["changes"][0];
+    assert_eq!(changes["base"], "main");
+    assert_eq!(changes["head"], Value::Null);
+    assert_eq!(changes["changed_packages"], json!(["@acme/ui"]));
+    assert_eq!(changes["changed_files"], json!(["packages/ui/index.js"]));
+}
+
+#[test]
+fn affected_with_nothing_changed_is_a_successful_no_op() {
+    let Some(dir) = git_monorepo() else { return };
+    let output = fnpm(dir.path())
+        .args(["run", "build", "--affected", "--base", "main", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["tasks"], json!([]));
+}
+
+#[test]
+fn affected_combines_with_filters_and_head() {
+    let Some(dir) = git_monorepo() else { return };
+    fs::write(dir.path().join("apps/web/main.js"), "\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "web"]);
+    // Uncommitted: ignored with --head HEAD.
+    fs::write(dir.path().join("apps/docs/wip.md"), "\n").unwrap();
+
+    let output = fnpm(dir.path())
+        .args([
+            "graph",
+            "--affected",
+            "--base",
+            "main",
+            "--head",
+            "HEAD",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(report["order"], json!(["web"]));
+
+    // `--filter` narrows the affected set.
+    let output = fnpm(dir.path())
+        .args([
+            "graph",
+            "--affected",
+            "--base",
+            "main",
+            "--filter",
+            "docs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout_json(&output)["order"], json!(["docs"]));
+}
+
+#[test]
+fn ref_selector_with_dependencies_builds_what_ci_needs() {
+    let Some(dir) = git_monorepo() else { return };
+    fs::write(dir.path().join("apps/web/main.js"), "\n").unwrap();
+    let output = fnpm(dir.path())
+        .args([
+            "run",
+            "build",
+            "--filter",
+            "[main]...",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(planned(&stdout_json(&output)), vec!["@acme/ui", "web"]);
+}
+
+#[test]
+fn a_root_lockfile_change_affects_everything() {
+    let Some(dir) = git_monorepo() else { return };
+    fs::write(dir.path().join("package-lock.json"), "{}\n").unwrap();
+    let output = fnpm(dir.path())
+        .args(["graph", "--affected", "--base", "main", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(report["order"], json!(["@acme/ui", "docs", "web"]));
+    assert_eq!(
+        report["changes"][0]["global_changes"],
+        json!(["package-lock.json"])
+    );
+}
+
+#[test]
+fn affected_errors_are_clear() {
+    let Some(dir) = git_monorepo() else { return };
+    fnpm(dir.path())
+        .args(["graph", "--affected", "--base", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unknown git ref \"nope\""));
+    fnpm(dir.path())
+        .args(["graph", "--base", "main"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--affected"));
 }

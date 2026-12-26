@@ -14,9 +14,12 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+use crate::affected::{self, Changes};
 
 /// Dependency sections that create an edge between two workspace packages.
 const DEPENDENCY_SECTIONS: [&str; 4] = [
@@ -71,6 +74,11 @@ pub struct Workspace {
     /// Sorted by name.
     pub packages: Vec<WorkspacePackage>,
     index: HashMap<String, usize>,
+    /// What `[ref]` selectors compare with: a commit, or `None` for the
+    /// working tree.
+    head: Option<String>,
+    /// Changes computed for `[ref]` selectors, by ref.
+    changes: RefCell<BTreeMap<String, Changes>>,
 }
 
 impl Workspace {
@@ -137,7 +145,33 @@ impl Workspace {
             source,
             packages,
             index,
+            head: None,
+            changes: RefCell::new(BTreeMap::new()),
         })
+    }
+
+    /// Compare `[ref]` selectors with `head` (a commit) instead of the
+    /// working tree.
+    pub fn set_head(&mut self, head: Option<String>) {
+        self.head = head;
+        self.changes.borrow_mut().clear();
+    }
+
+    /// What changed since `base` (cached per ref).
+    pub fn changes_since(&self, base: &str) -> Result<Changes> {
+        if let Some(c) = self.changes.borrow().get(base) {
+            return Ok(c.clone());
+        }
+        let c = affected::changes(self, base, self.head.as_deref())?;
+        self.changes
+            .borrow_mut()
+            .insert(base.to_string(), c.clone());
+        Ok(c)
+    }
+
+    /// Every change set the selectors used so far, by ref.
+    pub fn recorded_changes(&self) -> Vec<Changes> {
+        self.changes.borrow().values().cloned().collect()
     }
 
     pub fn get(&self, name: &str) -> Option<&WorkspacePackage> {
@@ -199,6 +233,8 @@ impl Workspace {
     /// - `./apps/web`, `{apps}`: packages in or under a directory (relative to `cwd`)
     /// - `name...` adds its dependencies, `...name` its dependents; `name^...`
     ///   and `...^name` select only those, without the package itself
+    /// - `[ref]` packages changed since a git ref (`...[main]`: and their
+    ///   dependents); `name[ref]` / `{dir}[ref]`: only those among them
     /// - `!selector` removes what it matches
     pub fn select(&self, filters: &[String], cwd: &Path) -> Result<BTreeSet<String>> {
         let mut included = BTreeSet::new();
@@ -207,7 +243,8 @@ impl Workspace {
         for raw in filters {
             let selector = Selector::parse(raw)?;
             let matched = self.matching(&selector, cwd)?;
-            if matched.is_empty() && !selector.exclude {
+            // Nothing changed is an answer, not a typo.
+            if matched.is_empty() && !selector.exclude && selector.since.is_none() {
                 bail!("no workspace package matches --filter {raw}");
             }
             if selector.exclude {
@@ -224,7 +261,8 @@ impl Workspace {
     }
 
     fn matching(&self, selector: &Selector, cwd: &Path) -> Result<BTreeSet<String>> {
-        let seeds: Vec<&WorkspacePackage> = match &selector.target {
+        let mut seeds: Vec<&WorkspacePackage> = match &selector.target {
+            Target::All => self.packages.iter().collect(),
             Target::Name(pattern) => self
                 .packages
                 .iter()
@@ -241,6 +279,10 @@ impl Workspace {
                     .collect()
             }
         };
+        if let Some(base) = &selector.since {
+            let changed = self.changes_since(base)?.packages(self);
+            seeds.retain(|p| changed.contains(&p.name));
+        }
         let mut out = BTreeSet::new();
         for pkg in seeds {
             if selector.include_self {
@@ -328,6 +370,8 @@ pub fn topological_sort(nodes: &[(String, Vec<String>)]) -> Result<Vec<String>> 
 
 #[derive(Debug, PartialEq)]
 enum Target {
+    /// Only a `[ref]` was given.
+    All,
     Name(String),
     Path(String),
 }
@@ -335,6 +379,8 @@ enum Target {
 #[derive(Debug, PartialEq)]
 struct Selector {
     target: Target,
+    /// `[ref]`: keep only packages changed since this git ref.
+    since: Option<String>,
     include_self: bool,
     with_dependencies: bool,
     with_dependents: bool,
@@ -370,10 +416,21 @@ impl Selector {
                 s = rest;
             }
         }
-        if s.is_empty() {
+        let mut since = None;
+        if let Some(open) = s.rfind('[').filter(|_| s.ends_with(']')) {
+            let reference = &s[open + 1..s.len() - 1];
+            if reference.is_empty() {
+                bail!("empty git ref in --filter selector: {raw:?}");
+            }
+            since = Some(reference.to_string());
+            s = &s[..open];
+        }
+        if s.is_empty() && since.is_none() {
             bail!("empty --filter selector: {raw:?}");
         }
-        let target = if let Some(inner) = s.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+        let target = if s.is_empty() {
+            Target::All
+        } else if let Some(inner) = s.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
             Target::Path(inner.to_string())
         } else if s == "." || s == ".." || s.starts_with("./") || s.starts_with("../") {
             Target::Path(s.to_string())
@@ -382,6 +439,7 @@ impl Selector {
         };
         Ok(Selector {
             target,
+            since,
             include_self,
             with_dependencies,
             with_dependents,
@@ -930,6 +988,22 @@ mod tests {
         assert!(s.exclude && s.with_dependents && s.with_dependencies && !s.include_self);
         assert_eq!(s.target, Target::Name("@a/b".to_string()));
         assert!(Selector::parse("...").is_err());
+
+        let s = Selector::parse("...[origin/main]").unwrap();
+        assert_eq!(s.target, Target::All);
+        assert_eq!(s.since.as_deref(), Some("origin/main"));
+        assert!(s.with_dependents && s.include_self && !s.with_dependencies);
+
+        let s = Selector::parse("{apps}[main]...").unwrap();
+        assert_eq!(s.target, Target::Path("apps".to_string()));
+        assert_eq!(s.since.as_deref(), Some("main"));
+        assert!(s.with_dependencies);
+
+        let s = Selector::parse("@acme/*[HEAD~2]").unwrap();
+        assert_eq!(s.target, Target::Name("@acme/*".to_string()));
+        assert_eq!(s.since.as_deref(), Some("HEAD~2"));
+
+        assert!(Selector::parse("[]").is_err());
     }
 
     #[test]

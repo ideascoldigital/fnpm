@@ -13,6 +13,7 @@ fnpm run build -r                # build every package, dependencies first
 fnpm run test --filter web...    # web and everything it depends on
 fnpm run lint -r --parallel      # no ordering, everything at once
 fnpm run build -r --dry-run      # print the plan, run nothing
+fnpm run test --affected         # only what changed since main, and what depends on it
 ```
 
 None of these need `fnpm setup`.
@@ -56,6 +57,8 @@ some, with pnpm's syntax, and implies `-r`. Repeat it to combine selectors:
 | `web...` | `web` and everything it depends on |
 | `...ui` | `ui` and everything that depends on it |
 | `web^...` / `...^ui` | the same without the package itself |
+| `[main]`, `...[origin/main]` | packages changed since a git ref (and, with `...`, their dependents); see below |
+| `{apps}[main]`, `@acme/*[main]` | the changed ones among those |
 | `!docs` | removes what it matches (alone: everything except it) |
 
 A selector that matches nothing is an error, so a typo does not silently run
@@ -81,6 +84,53 @@ tasks. The command exits `1` when any task failed and prints a summary.
 Packages that do not define the script are listed as skipped; when no selected
 package defines it, the command fails. `fnpm run -r` without a script lists the
 scripts of every selected package.
+
+## Affected packages: `--affected` and `[ref]`
+
+`--affected` runs only what a change can break: the packages with a changed
+file since `--base`, and every package that depends on them. It is the pnpm
+selector `...[<base>]`, and works on `fnpm run` (it implies `-r`) and
+`fnpm graph`. Other `--filter` selectors narrow it (`--affected --filter
+./apps` = the affected apps).
+
+```bash
+fnpm run test --affected                       # vs main (or master)
+fnpm run lint --affected --base origin/develop
+fnpm run build --filter "...[origin/main]..."  # affected + what they need built
+```
+
+**What counts as changed.** The files between the merge base of `--base` and
+the head. The head is the working tree by default: commits on the branch, plus
+staged, unstaged and untracked (not ignored) files. `--head <ref>` compares
+with a commit instead and ignores the working tree. Renames count for both the
+old and the new path. A file belongs to the deepest package whose directory
+contains it; files outside every package do not change any package, except
+the root files every package builds with, which change **every** package:
+the root `package.json`, `pnpm-workspace.yaml`, lockfiles, `.npmrc`,
+`.yarnrc.yml`, `.pnpmfile.cjs`, `.nvmrc`, `.node-version`, `.tool-versions`,
+`bunfig.toml`, `deno.json(c)`, `deno.lock` and `tsconfig*.json`. This errs on the
+side of running more: a missed package is worse than an extra one.
+
+**Default base.** Without `--base`: on GitHub Actions the pull request's target
+branch (`GITHUB_BASE_REF`, tried as `origin/<branch>` then `<branch>`), else
+`main`, `origin/main`, `master`, `origin/master`, the first that exists.
+
+**Nothing affected** is a successful no-op (exit 0, `tasks: []`), unlike a
+`--filter` name that matches nothing, which is an error.
+
+**In CI**, `--affected` alone does not build the unchanged dependencies of an
+affected package. When a task needs them built (a `build` or a `test` that
+imports `dist/`), select them too with `--filter "...[origin/main]..."`.
+History is needed to find the merge base: with `actions/checkout`, set
+`fetch-depth: 0`.
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- run: fnpm run build --filter "...[origin/${{ github.base_ref }}]..."
+- run: fnpm run test --affected
+```
 
 ## JSON (`--json`)
 
@@ -138,6 +188,26 @@ scripts of every selected package.
 ```
 
 `status` is `success`, `failed`, `skipped`, or `planned` with `--dry-run`.
+
+With `--affected` or a `[ref]` selector, both reports add `changes`, one entry
+per ref:
+
+```json
+"changes": [
+  {
+    "base": "main",
+    "merge_base": "5f70e501c4…",
+    "head": null,
+    "changed_files": ["packages/ui/src/button.tsx"],
+    "changed_packages": ["@acme/ui"],
+    "global_changes": []
+  }
+]
+```
+
+`head` is `null` for the working tree. `changed_files` are relative to the
+workspace root (files outside it are left out). A non-empty `global_changes`
+means every package was affected.
 Tasks are listed in the order they were planned (dependencies first).
 
 ## Design rules
@@ -156,8 +226,7 @@ These keep monorepo support upgradable; new features follow them too:
 ## Roadmap
 
 1. ~~Workspace graph and topological runner~~ (this page)
-2. `--affected --base <ref>`: packages changed since a git ref, plus their
-   dependents
+2. ~~`--affected --base <ref>` and `[ref]` selectors~~
 3. Local task cache: hash of the package's tracked files, its dependencies'
    hashes, the lockfile and the command; replay outputs and logs on a hit
 4. Remote cache over HTTP
@@ -168,5 +237,8 @@ These keep monorepo support upgradable; new features follow them too:
 - Deno members are read from `deno.json` only (not `deno.jsonc`), and edges come
   from `package.json` dependencies only (not deno `imports`).
 - Members outside the root (`../shared`) are ignored.
+- `--affected` works at package granularity: any changed file in a package
+  (a README too) affects it; a lockfile change affects every package rather
+  than only the importers whose dependencies changed.
 - An edge is created by name; a range the workspace version does not satisfy
   (which the package manager would install from the registry) still counts.

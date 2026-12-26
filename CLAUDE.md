@@ -40,6 +40,7 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 | `src/adapt.rs` | `fnpm adapt`: AST usage scan → anti-corruption layer (port + adapter) generation |
 | `src/ai_review.rs` | Optional local Ollama review of generated layers (advisory only; `--ai` flag or `ai.enabled` config) |
 | `src/workspace.rs` | Monorepo graph: discovers members from `pnpm-workspace.yaml` / `package.json` `workspaces` / `deno.json`, edges, pnpm-style `--filter` selectors |
+| `src/affected.rs` | Packages changed since a git ref (merge base → working tree or `--head`); root lockfile/manifest changes affect every package |
 | `src/task_runner.rs` | Runs a script over workspace packages in topological order with bounded concurrency |
 | `src/workspace_cli.rs` | `fnpm run -r/--filter` and `fnpm graph` commands (human + `fnpm/v1` JSON) |
 | `src/detector.rs` | Package manager detection via lockfiles |
@@ -88,7 +89,7 @@ cargo test --test integration_tests      # CLI integration tests
 cargo test --test agent_mode_tests       # --json / --yes / exit codes / fnpm allow
 cargo test --test mcp_tests              # fnpm mcp over stdio
 cargo test --test agent_hook_tests       # fnpm hook claude-code stdin/stdout contract
-cargo test --test workspace_tests        # fnpm graph / fnpm run -r on a real npm workspace
+cargo test --test workspace_tests        # fnpm graph / fnpm run -r / --affected on a real npm workspace + git
 cargo test --all-features                # Everything
 ```
 

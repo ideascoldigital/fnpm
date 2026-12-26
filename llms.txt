@@ -60,6 +60,7 @@ src/
 ├── adapt.rs / adapter.rs # Anti-corruption layer generation
 ├── workspace.rs         # Monorepo graph: workspace discovery, edges, --filter
 ├── task_runner.rs       # Topological, concurrent script runner over the graph
+├── affected.rs          # git diff since a ref → changed packages (--affected, [ref])
 ├── workspace_cli.rs     # `fnpm run -r/--filter` and `fnpm graph` (human + JSON)
 ├── package_manager.rs   # Package manager trait + supply-chain gate
 └── package_managers/    # npm, yarn, pnpm, bun, deno
@@ -136,6 +137,7 @@ fnpm remove <package>
 fnpm run <script>
 fnpm run <script> -r                 # monorepo: every package, dependencies first
 fnpm run <script> --filter web...    # monorepo: pnpm selector syntax
+fnpm run <script> --affected         # monorepo: changed since main + dependents
 fnpm graph --json                    # monorepo: packages, edges, order
 fnpm dlx <command>   # audited; hooks also audit npx, pnpx, bunx, dx, <pm> dlx, bun x
 

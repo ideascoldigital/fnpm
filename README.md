@@ -227,6 +227,7 @@ fnpm graph                       # packages, workspace dependencies, build order
 fnpm run build -r                # every package, dependencies first, in parallel
 fnpm run test --filter web...    # web and what it depends on (pnpm selector syntax)
 fnpm run build -r --dry-run      # the plan, without running it
+fnpm run test --affected         # only what changed since main + its dependents
 ```
 
 **[Monorepo guide →](docs/MONOREPO.md)**
@@ -246,7 +247,8 @@ fnpm run build -r --dry-run      # the plan, without running it
 | `fnpm adapt <pkg> [--ai]` | Generate anti-corruption layer (port + adapter); `--ai` adds local Ollama review |
 | `fnpm run <script>` | Run package script |
 | `fnpm run <script> -r` / `--filter <sel>` | Run it across a monorepo, dependencies first (`--parallel`, `--concurrency`, `--dry-run`) |
-| `fnpm graph` | Show workspace packages, dependencies and build order |
+| `fnpm run <script> --affected [--base <ref>]` | Only packages changed since a git ref, and their dependents |
+| `fnpm graph` | Show workspace packages, dependencies and build order (`--affected` too) |
 | `fnpm dlx <cmd>` | Execute command (like npx), audited first. Hooks also audit `npx`, `pnpx`, `bunx`, `dx`, `pnpm dlx`, `yarn dlx`, `bun x` |
 | `fnpm doctor` | Run diagnostics + drama score detection |
 | `fnpm doctor --fix [--keep <pm>]` | Remove conflicting lockfiles, keep one |
@@ -280,6 +282,7 @@ src/
 ├── security.rs          # Security scanner
 ├── workspace.rs         # Monorepo workspace graph and --filter selectors
 ├── task_runner.rs       # Runs a script across workspace packages in order
+├── affected.rs          # Packages changed since a git ref (--affected, [ref])
 ├── package_manager.rs   # Package manager trait
 └── package_managers/    # npm, yarn, pnpm, bun, deno implementations
 ```

@@ -59,7 +59,8 @@ user before `fnpm allow`. See [CLAUDE_CODE.md](CLAUDE_CODE.md).
 | `--no-audit` | `add` | skip the audit (recorded as a warning) |
 
 In a monorepo, `fnpm graph --json` and `fnpm run <script> -r --json` (or
-`--filter`) return the workspace graph and one result per task; see
+`--filter`, `--affected`) return the workspace graph and one result per task,
+plus the git `changes` behind an `--affected` or `[ref]` selection; see
 [MONOREPO.md](MONOREPO.md#json---json). A failed task exits `1`.
 
 `fnpm scan` exits with `2` only when `--max-risk` is given explicitly, so it can

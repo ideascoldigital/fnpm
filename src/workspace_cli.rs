@@ -5,9 +5,10 @@
 use anyhow::{anyhow, Result};
 use colored::Colorize;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use crate::affected::Changes;
 use crate::output;
 use crate::package_managers::binary_for;
 use crate::report::SCHEMA;
@@ -15,22 +16,79 @@ use crate::say;
 use crate::task_runner::{self, RunOptions, TaskStatus};
 use crate::workspace::{Workspace, WorkspacePackage, WorkspaceSource};
 
+/// `--affected`, `--base` and `--head`.
+pub struct ChangeArgs {
+    pub affected: bool,
+    pub base: Option<String>,
+    pub head: Option<String>,
+}
+
 pub struct RunArgs {
     pub filter: Vec<String>,
     pub concurrency: Option<usize>,
     pub parallel: bool,
     pub bail: bool,
     pub dry_run: bool,
+    pub changes: ChangeArgs,
 }
 
-fn find_workspace() -> Result<(Workspace, std::path::PathBuf)> {
+fn find_workspace(head: Option<String>) -> Result<(Workspace, std::path::PathBuf)> {
     let cwd = std::env::current_dir()?;
-    let ws = Workspace::find(&cwd)?.ok_or_else(|| {
+    let mut ws = Workspace::find(&cwd)?.ok_or_else(|| {
         anyhow!(
             "not inside a monorepo: no workspaces in package.json, pnpm-workspace.yaml or deno.json"
         )
     })?;
+    ws.set_head(head);
     Ok((ws, cwd))
+}
+
+/// The packages `--filter` selects, narrowed to the affected ones with
+/// `--affected` (which is `...[<base>]`: changed since the base, and their
+/// dependents).
+fn select(
+    ws: &Workspace,
+    filter: &[String],
+    cwd: &std::path::Path,
+    changes: &ChangeArgs,
+) -> Result<BTreeSet<String>> {
+    let selected = ws.select(filter, cwd)?;
+    if !changes.affected {
+        return Ok(selected);
+    }
+    let base = match &changes.base {
+        Some(base) => base.clone(),
+        None => crate::affected::default_base(&ws.root)?,
+    };
+    let affected = ws.select(&[format!("...[{base}]")], cwd)?;
+    Ok(selected.intersection(&affected).cloned().collect())
+}
+
+/// One line per change set the selection used.
+fn print_changes(ws: &Workspace, selected: usize) {
+    for c in ws.recorded_changes() {
+        let short = &c.merge_base[..c.merge_base.len().min(8)];
+        let head = c.head.as_deref().unwrap_or("working tree");
+        let global = if c.global_changes.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} changed, so every package is affected",
+                c.global_changes.join(", ")
+            )
+        };
+        say!(
+            "{} {} file(s) changed between {} ({}) and {}, in {} package(s){}; {} selected",
+            "fnpm:".cyan().bold(),
+            c.changed_files.len(),
+            c.base.bright_white(),
+            short,
+            head,
+            c.changed_packages.len(),
+            global,
+            selected
+        );
+    }
 }
 
 fn print_json<T: Serialize>(value: &T) {
@@ -77,6 +135,9 @@ struct RunReport {
     missing_script: Vec<String>,
     summary: RunSummary,
     duration_ms: u64,
+    /// The git changes `--affected` / `[ref]` selectors used.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<Changes>,
     warnings: Vec<String>,
 }
 
@@ -90,8 +151,9 @@ struct ScriptsReport {
 }
 
 pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
-    let (ws, cwd) = find_workspace()?;
-    let selected = ws.select(&args.filter, &cwd)?;
+    let (ws, cwd) = find_workspace(args.changes.head.clone())?;
+    let selected = select(&ws, &args.filter, &cwd, &args.changes)?;
+    print_changes(&ws, selected.len());
 
     let Some(script) = script else {
         return list_scripts(&ws, &selected);
@@ -107,21 +169,30 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
         })
         .max(1);
     let (tasks, missing) = task_runner::plan(&ws, &selected, &script, args.parallel)?;
-    if tasks.is_empty() {
+    // With a change-based selection, nothing to run is a normal outcome.
+    let by_changes = !ws.recorded_changes().is_empty();
+    if tasks.is_empty() && by_changes {
+        say!(
+            "{} nothing to run: no affected package has a \"{script}\" script",
+            "fnpm:".green().bold()
+        );
+    } else if tasks.is_empty() {
         return Err(anyhow!(
             "none of the {} selected package(s) has a \"{script}\" script",
             selected.len()
         ));
     }
 
-    say!(
-        "{} {} in {} package(s) with {} (concurrency {})",
-        "fnpm:".cyan().bold(),
-        script.bright_white().bold(),
-        tasks.len(),
-        manager.bright_white(),
-        concurrency
-    );
+    if !tasks.is_empty() {
+        say!(
+            "{} {} in {} package(s) with {} (concurrency {})",
+            "fnpm:".cyan().bold(),
+            script.bright_white().bold(),
+            tasks.len(),
+            manager.bright_white(),
+            concurrency
+        );
+    }
     if !missing.is_empty() {
         say!(
             "  {} {}",
@@ -160,6 +231,8 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
                 error: None,
             })
             .collect()
+    } else if tasks.is_empty() {
+        Vec::new()
     } else {
         let binary = binary_for(&manager)?;
         let opts = RunOptions {
@@ -195,7 +268,7 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
         .collect();
     let ok = failed.is_empty() && summary.skipped == 0;
 
-    if !args.dry_run {
+    if !args.dry_run && !tasks.is_empty() {
         print_summary(&tasks, &outcomes, &summary, elapsed);
     }
 
@@ -230,6 +303,7 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
             missing_script: missing,
             summary,
             duration_ms: elapsed.as_millis() as u64,
+            changes: ws.recorded_changes(),
             warnings: output::take_warnings(),
         };
         print_json(&report);
@@ -325,12 +399,14 @@ struct GraphReport<'a> {
     packages: Vec<GraphPackage<'a>>,
     /// Dependencies first; empty when the graph has a cycle (see `warnings`).
     order: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<Changes>,
     warnings: Vec<String>,
 }
 
-pub fn graph(filter: Vec<String>) -> Result<()> {
-    let (ws, cwd) = find_workspace()?;
-    let selected = ws.select(&filter, &cwd)?;
+pub fn graph(filter: Vec<String>, changes: ChangeArgs) -> Result<()> {
+    let (ws, cwd) = find_workspace(changes.head.clone())?;
+    let selected = select(&ws, &filter, &cwd, &changes)?;
     let manager = task_runner::detect_manager(&ws);
     let order: Vec<String> = match ws.topological_order() {
         Ok(order) => order.into_iter().filter(|n| selected.contains(n)).collect(),
@@ -359,11 +435,13 @@ pub fn graph(filter: Vec<String>) -> Result<()> {
             package_manager: manager,
             packages,
             order,
+            changes: ws.recorded_changes(),
             warnings: output::take_warnings(),
         });
         return Ok(());
     }
 
+    print_changes(&ws, selected.len());
     say!(
         "{} {} ({}, {}) — {} package(s)",
         "Workspace:".green().bold(),
