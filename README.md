@@ -228,7 +228,7 @@ In Claude Code, the `fnpm` plugin bundles the MCP server, a skill for the audit 
 | `fnpm remove <pkg>` | Remove package |
 | `fnpm adapt <pkg> [--ai]` | Generate anti-corruption layer (port + adapter); `--ai` adds local Ollama review |
 | `fnpm run <script>` | Run package script |
-| `fnpm dlx <cmd>` | Execute command (like npx) |
+| `fnpm dlx <cmd>` | Execute command (like npx), audited first. Hooks also audit `npx`, `pnpx`, `bunx`, `dx`, `pnpm dlx`, `yarn dlx`, `bun x` |
 | `fnpm doctor` | Run diagnostics + drama score detection |
 | `fnpm doctor --fix [--keep <pm>]` | Remove conflicting lockfiles, keep one |
 | `fnpm hooks status\|create\|remove` | Manage hooks |

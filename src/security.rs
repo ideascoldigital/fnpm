@@ -29,6 +29,19 @@ pub struct PackageAudit {
     pub risk_score: u32,
 }
 
+/// Progress reported by [`SecurityScanner::scan_transitive_with_progress`].
+#[derive(Debug)]
+pub enum ScanEvent<'a> {
+    /// About to scan `package`; `scanned` packages are done so far.
+    Scanning {
+        package: &'a str,
+        depth: usize,
+        scanned: usize,
+    },
+    /// A dependency could not be scanned (the root failing is an error).
+    Warning(String),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TransitiveScanResult {
     pub total_packages: usize,
@@ -1593,6 +1606,45 @@ impl SecurityScanner {
             max_depth.to_string().bright_white()
         );
 
+        let pb = ProgressBar::new_spinner();
+        pb.set_style(
+            ProgressStyle::default_spinner()
+                .template("{spinner:.cyan} {msg}")
+                .unwrap()
+                .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"),
+        );
+
+        let result = self.scan_transitive_with_progress(package, max_depth, &mut |event| {
+            match event {
+                ScanEvent::Scanning { package, depth, .. } => {
+                    let indent = "  ".repeat(depth);
+                    let arrow = if depth == 0 { "📦" } else { "↳" };
+                    pb.set_message(format!(
+                        "{}{} Scanning: {}",
+                        indent,
+                        arrow,
+                        package.bright_white()
+                    ));
+                    pb.tick();
+                }
+                // pb.println is hidden when stderr is not a terminal;
+                // warnings must reach scripts and the JSON report too.
+                ScanEvent::Warning(message) => pb.suspend(|| crate::output::warn(message)),
+            }
+        });
+        pb.finish_and_clear();
+        result
+    }
+
+    /// [`Self::scan_transitive_dependencies`] without any output of its own:
+    /// progress and warnings go to `on_event`, so a caller can draw them.
+    /// Fails when the root package itself cannot be scanned.
+    pub fn scan_transitive_with_progress(
+        &self,
+        package: &str,
+        max_depth: usize,
+        on_event: &mut dyn FnMut(ScanEvent<'_>),
+    ) -> Result<TransitiveScanResult> {
         let mut result = TransitiveScanResult {
             total_packages: 0,
             scanned_packages: 0,
@@ -1605,15 +1657,6 @@ impl SecurityScanner {
 
         let mut visited = HashSet::new();
         let mut to_scan = vec![(package.to_string(), 0)];
-
-        // Create progress bar
-        let pb = ProgressBar::new_spinner();
-        pb.set_style(
-            ProgressStyle::default_spinner()
-                .template("{spinner:.cyan} {msg}")
-                .unwrap()
-                .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"),
-        );
 
         while let Some((current_package, depth)) = to_scan.pop() {
             if depth > max_depth {
@@ -1630,17 +1673,11 @@ impl SecurityScanner {
 
             visited.insert(current_package.clone());
             result.total_packages += 1;
-
-            // Update progress bar
-            let indent = "  ".repeat(depth);
-            let arrow = if depth == 0 { "📦" } else { "↳" };
-            pb.set_message(format!(
-                "{}{} Scanning: {}",
-                indent,
-                arrow,
-                current_package.bright_white()
-            ));
-            pb.tick();
+            on_event(ScanEvent::Scanning {
+                package: &current_package,
+                depth,
+                scanned: result.scanned_packages,
+            });
 
             // Audit the package
             match self.audit_package_quiet(&current_package) {
@@ -1667,18 +1704,15 @@ impl SecurityScanner {
 
                     result.package_audits.insert(current_package.clone(), audit);
                 }
-                Err(e) => {
-                    pb.println(format!(
-                        "   {} Failed to scan {}: {}",
-                        "⚠".yellow(),
-                        current_package.bright_black(),
-                        e.to_string().bright_black()
-                    ));
+                Err(e) if depth == 0 => {
+                    // Nothing was audited: never report this as a pass.
+                    return Err(e.context(format!("could not scan {current_package}")));
                 }
+                Err(e) => on_event(ScanEvent::Warning(format!(
+                    "dependency {current_package} could not be scanned: {e}"
+                ))),
             }
         }
-
-        pb.finish_and_clear();
 
         Ok(result)
     }
@@ -2702,6 +2736,15 @@ mod tests {
 
     fn scanner() -> SecurityScanner {
         SecurityScanner::new("npm".to_string()).expect("failed to create scanner")
+    }
+
+    #[test]
+    fn transitive_scan_fails_when_the_root_cannot_be_scanned() {
+        // Regression: a failed sandbox install used to yield an empty result
+        // that the policy read as "audit passed" with nothing scanned.
+        let scanner = SecurityScanner::new("no-such-manager".to_string()).unwrap();
+        let result = scanner.scan_transitive_dependencies("left-pad", 2);
+        assert!(result.is_err(), "root scan failure must be an error");
     }
 
     fn empty_audit(name: &str) -> PackageAudit {

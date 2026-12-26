@@ -585,3 +585,256 @@ fn test_hook_no_package_json_unknown_warns() {
         stderr
     );
 }
+
+const EXECUTORS: [&str; 4] = ["npx", "pnpx", "bunx", "dx"];
+
+fn executor_hook(dir: &std::path::Path, tool: &str) -> std::path::PathBuf {
+    if cfg!(windows) {
+        dir.join(format!(".fnpm/{tool}.bat"))
+    } else {
+        dir.join(format!(".fnpm/{tool}"))
+    }
+}
+
+#[test]
+#[serial]
+fn test_setup_creates_executor_hooks() {
+    let temp_dir = TempDir::new().unwrap();
+    let temp_path = temp_dir.path();
+    fs::write(temp_path.join("package.json"), r#"{"name": "test"}"#).unwrap();
+
+    get_fnpm_command()
+        .current_dir(temp_path)
+        .arg("setup")
+        .arg("npm")
+        .assert()
+        .success();
+
+    // Executors are hooked whatever the project's package manager is.
+    for tool in EXECUTORS {
+        let hook = executor_hook(temp_path, tool);
+        let content = fs::read_to_string(&hook)
+            .unwrap_or_else(|_| panic!("missing executor hook {}", hook.display()));
+        assert!(content.contains(&format!("FNPM Hook for {tool}")));
+        assert!(content.contains(&format!("intercept {tool}")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&hook).unwrap().permissions().mode();
+            assert!(mode & 0o111 != 0, "{tool} hook must be executable");
+        }
+    }
+
+    // The package manager hook routes its own executor subcommands too.
+    if !cfg!(windows) {
+        let hook = fs::read_to_string(temp_path.join(".fnpm/npm")).unwrap();
+        assert!(hook.contains("intercept npm dlx"));
+        assert!(hook.contains(r#""x"|"exec")"#));
+        assert!(!hook.contains("exec bunx"), "bun x must not skip the audit");
+    }
+}
+
+#[test]
+#[serial]
+fn test_deno_hook_intercepts_deno_run() {
+    if cfg!(windows) {
+        return;
+    }
+    let temp_dir = TempDir::new().unwrap();
+    let temp_path = temp_dir.path();
+
+    get_fnpm_command()
+        .current_dir(temp_path)
+        .arg("setup")
+        .arg("deno")
+        .assert()
+        .success();
+
+    let hook = fs::read_to_string(temp_path.join(".fnpm/deno")).unwrap();
+    assert!(hook.contains(r#"intercept deno "$@""#));
+    // `deno run` is not a package.json script runner.
+    assert!(!hook.contains(r#""run"|"r")"#));
+}
+
+#[test]
+#[serial]
+fn test_hooks_remove_deletes_executor_hooks() {
+    let temp_dir = TempDir::new().unwrap();
+    let temp_path = temp_dir.path();
+
+    get_fnpm_command()
+        .current_dir(temp_path)
+        .arg("setup")
+        .arg("pnpm")
+        .assert()
+        .success();
+    assert!(executor_hook(temp_path, "npx").exists());
+
+    get_fnpm_command()
+        .current_dir(temp_path)
+        .arg("hooks")
+        .arg("remove")
+        .assert()
+        .success();
+
+    for tool in EXECUTORS {
+        assert!(
+            !executor_hook(temp_path, tool).exists(),
+            "{tool} hook left behind"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn fake_tool(dir: &std::path::Path, name: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, "#!/bin/sh\necho \"real-$0 $*\"\nexit 7\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn intercept(dir: &std::path::Path, bin: &std::path::Path, args: &[&str]) -> Command {
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = get_fnpm_command();
+    cmd.current_dir(dir)
+        .env("FNPM_BYPASS_CLI", "1")
+        .env("PATH", path)
+        .arg("intercept")
+        .args(args);
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn test_intercept_blocks_unauditable_git_package() {
+    let temp_dir = TempDir::new().unwrap();
+    let bin = temp_dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fake_tool(&bin, "npx");
+
+    // No `fnpm setup`: defaults apply, block_exotic_subdeps is on.
+    intercept(temp_dir.path(), &bin, &["npx", "github:evil/payload"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("real-").not())
+        .stderr(predicate::str::contains("cannot be audited"));
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn test_intercept_passes_through_when_nothing_is_fetched() {
+    let temp_dir = TempDir::new().unwrap();
+    let bin = temp_dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fake_tool(&bin, "pnpm");
+
+    // `pnpm exec` runs project binaries: no audit, real tool, its exit code.
+    intercept(temp_dir.path(), &bin, &["pnpm", "exec", "eslint", "."])
+        .assert()
+        .code(7)
+        .stdout(predicate::str::contains("exec eslint ."));
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn test_intercept_runs_local_binary_without_audit() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    fs::write(root.join("package.json"), r#"{"name": "test"}"#).unwrap();
+    fs::write(root.join("node_modules/.bin/tsc"), "").unwrap();
+    fake_tool(&bin, "npx");
+
+    // npx runs the project's own tsc, so nothing is downloaded or audited.
+    intercept(root, &bin, &["npx", "tsc", "--noEmit"])
+        .assert()
+        .code(7)
+        .stdout(predicate::str::contains("tsc --noEmit"))
+        .stderr(predicate::str::contains("Auditing").not());
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn test_intercept_skips_its_own_hook_on_path() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    get_fnpm_command()
+        .current_dir(root)
+        .arg("setup")
+        .arg("npm")
+        .assert()
+        .success();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fake_tool(&bin, "bunx");
+
+    // .fnpm comes first on PATH, like after `source .fnpm/setup.sh`.
+    let path = format!(
+        "{}:{}:{}",
+        root.join(".fnpm").display(),
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    get_fnpm_command()
+        .current_dir(root)
+        .env("FNPM_BYPASS_CLI", "1")
+        .env("FNPM_HOOK_ACTIVE", "1")
+        .env("PATH", path)
+        .args(["intercept", "bunx", "cowsay"])
+        .assert()
+        .code(7)
+        .stdout(predicate::str::contains("real-"));
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn test_hook_passes_through_when_fnpm_started_the_command() {
+    // Regression: with .fnpm on PATH by absolute path, fnpm's own sandbox
+    // install (`npm install` with FNPM_HOOK_ACTIVE=1) hit the hook, which
+    // exited with "recursion detected" — so audits scanned nothing.
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    get_fnpm_command()
+        .current_dir(root)
+        .arg("setup")
+        .arg("npm")
+        .assert()
+        .success();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = bin.join("npm");
+        fs::write(&fake, "#!/bin/sh\necho \"real-npm $*\"\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}:{}",
+        root.join(".fnpm").display(),
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // Either the fake or a system npm (common paths are tried first) runs;
+    // what matters is that the hook hands over instead of failing.
+    Command::new(root.join(".fnpm/npm"))
+        .current_dir(root)
+        .env("FNPM_HOOK_ACTIVE", "1")
+        .env("PATH", path)
+        .arg("--version")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("recursion").not());
+}

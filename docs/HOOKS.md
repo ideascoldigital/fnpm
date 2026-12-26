@@ -108,6 +108,65 @@ The following package manager commands are intercepted and redirected:
 
 *Note: `<pm>` represents your configured package manager (npm, yarn, pnpm, bun, deno)*
 
+### Package executors (npx, bunx, pnpx, dx...)
+
+Executors download a package and run its code in one step, so without a hook
+they skip every check `fnpm add` makes. fnpm installs a hook for each
+standalone executor, whatever the project's package manager is, and the
+package manager hook routes its own executor subcommands:
+
+| Intercepted | Real tool run afterwards |
+|-------------|--------------------------|
+| `npx <pkg>`, `npm exec <pkg>`, `npm x <pkg>`, `npm dlx <pkg>` | `npx` / `npm exec` |
+| `pnpx <pkg>`, `pnpm dlx <pkg>` | `pnpx` / `pnpm dlx` |
+| `yarn dlx <pkg>` | `yarn dlx` (Yarn 2+), `npx` (Yarn 1) |
+| `bunx <pkg>`, `bun x <pkg>`, `bun dlx <pkg>` | `bunx` / `bun x` |
+| `dx <pkg>`, `deno x <pkg>`, `deno run npm:<pkg>` | `dx` / `deno` |
+
+Each one goes through `fnpm intercept <tool> <args...>`, which:
+
+1. Works out which packages the invocation fetches: the command itself, or
+   the `-p` / `--package` values when given (`npx -p typescript tsc`).
+2. Skips packages already installed in the project when the executor would
+   run that copy (`npx tsc` with `node_modules/.bin/tsc`; npx and bunx only).
+3. Checks `minimum_release_age`, audits the packages and their dependencies
+   in a sandbox, and applies the risk policy: interactive runs are asked,
+   unattended runs are blocked (exit code 2).
+4. Refuses git, URL and tarball specs (`npx github:user/repo`) while
+   `block_exotic_subdeps` is on, since they cannot be audited. JSR packages
+   (`dx jsr:@std/...`) run with a warning: the scanner only reads npm.
+5. Runs the real binary (found on PATH, skipping fnpm's hooks) with the
+   original arguments and exits with its status.
+
+What the user sees, on stderr (the tool's own stdout is untouched):
+
+```
+╭────────────────────────────────────────────────────────────────────╮
+│ ● ● ●  fnpm intercepted npx create-vite@5 my-app   I D E A S C O L │
+│ Nothing runs until the audit is done.                              │
+╰─┬──────────────────────────────────────────────────────────────────╯
+  ◇  Release age
+  │  create-vite@5.4.0 · older than 24h
+  ●  Dependency audit
+  │  12 scanned · picocolors
+  ○  Risk policy
+  │
+```
+
+The three IdeasCol logo dots (yellow, blue, red) are the loading
+indicator: one lights at a time while the audit runs. The rail then closes
+with `Audit passed · N packages · risk ▰▱▱▱▱ safe · 4.2s → running <cmd>`,
+or with the blocking findings, the `fnpm allow` command and `exit 2`.
+The live view needs an interactive terminal at least 72 columns wide.
+Pipes, CI (`CI` set), `NO_COLOR`, `TERM=dumb` and `--json` get plain
+`fnpm:` lines instead, one per finished step, with no escape codes.
+Colors use 24-bit escapes when `COLORTERM` says so, 256 colors otherwise.
+
+Invocations that fetch nothing pass straight through: `npx --version`,
+`npx -c "<cmd>"`, `pnpm exec`, `yarn exec`, `deno run main.ts`.
+`fnpm dlx <pkg>` is audited the same way. Executor hooks need no `fnpm setup`:
+without `.fnpm/config.json` the default protections apply.
+
 ## Advanced Usage
 
 ### Bypassing Hooks
@@ -135,6 +194,7 @@ After setup, your project will have:
 ├── <package-manager>     # Executable hook script (Unix)
 ├── <package-manager>.bat # Batch file (Windows)
 ├── <package-manager>.ps1 # PowerShell script (Windows)
+├── npx, pnpx, bunx, dx   # Executor hooks (.bat/.ps1 on Windows)
 ├── aliases.sh           # Shell aliases and functions
 └── setup.sh             # Activation script
 ```
