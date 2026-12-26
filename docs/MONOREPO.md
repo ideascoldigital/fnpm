@@ -106,10 +106,29 @@ with a commit instead and ignores the working tree. Renames count for both the
 old and the new path. A file belongs to the deepest package whose directory
 contains it; files outside every package do not change any package, except
 the root files every package builds with, which change **every** package:
-the root `package.json`, `pnpm-workspace.yaml`, lockfiles, `.npmrc`,
-`.yarnrc.yml`, `.pnpmfile.cjs`, `.nvmrc`, `.node-version`, `.tool-versions`,
-`bunfig.toml`, `deno.json(c)`, `deno.lock` and `tsconfig*.json`. This errs on the
-side of running more: a missed package is worse than an extra one.
+the root `package.json`, `pnpm-workspace.yaml`, `yarn.lock`, `bun.lock(b)`,
+`.npmrc`, `.yarnrc.yml`, `.pnpmfile.cjs`, `.nvmrc`, `.node-version`,
+`.tool-versions`, `bunfig.toml`, `deno.json(c)`, `deno.lock` and
+`tsconfig*.json`. This errs on the side of running more: a missed package is
+worse than an extra one.
+
+**Lockfiles are compared per package.** A changed `pnpm-lock.yaml` (lockfile
+v5, v6 and v9) or `package-lock.json` / `npm-shrinkwrap.json` (lockfile v2
+and v3) does not affect everything: fnpm compares the file at the merge base
+with the head and walks each workspace package's resolved dependency tree. A
+package is affected when its own lockfile entry changed or when any package
+it resolves to, directly or transitively, has a different entry (version,
+integrity, dependencies). npm's `node_modules` lookup is followed, so a
+nested copy shadows the hoisted one. A bump of a library used by one package
+affects that package and its dependents only.
+
+It still affects every package when the change cannot be narrowed down: a
+lockfile that is new or was removed, one that does not parse, a change outside
+the per-package sections (pnpm `settings`, `overrides`, `catalogs`,
+`patchedDependencies`; a different `lockfileVersion`), npm lockfile v1, and
+any change to the root's own dependencies, since tooling there (TypeScript,
+linters, test runners) is used by every package. `yarn.lock` and `bun.lock`
+have no per-package sections, so they always affect everything.
 
 **Default base.** Without `--base`: on GitHub Actions the pull request's target
 branch (`GITHUB_BASE_REF`, tried as `origin/<branch>` then `<branch>`), else
@@ -200,14 +219,20 @@ per ref:
     "head": null,
     "changed_files": ["packages/ui/src/button.tsx"],
     "changed_packages": ["@acme/ui"],
-    "global_changes": []
+    "global_changes": [],
+    "lockfiles": [
+      { "file": "pnpm-lock.yaml", "packages": ["@acme/utils"] }
+    ]
   }
 ]
 ```
 
 `head` is `null` for the working tree. `changed_files` are relative to the
 workspace root (files outside it are left out). A non-empty `global_changes`
-means every package was affected.
+means every package was affected. `lockfiles` lists each changed lockfile with
+the packages whose resolved dependencies changed; when it could not be
+narrowed down, `affects_all_because` says why and the file is also in
+`global_changes`.
 Tasks are listed in the order they were planned (dependencies first).
 
 ## Design rules
@@ -238,7 +263,9 @@ These keep monorepo support upgradable; new features follow them too:
   from `package.json` dependencies only (not deno `imports`).
 - Members outside the root (`../shared`) are ignored.
 - `--affected` works at package granularity: any changed file in a package
-  (a README too) affects it; a lockfile change affects every package rather
-  than only the importers whose dependencies changed.
+  (a README too) affects it.
+- A dependency that only one package imports but that is installed by
+  another (hoisting, phantom dependencies) is not followed: fnpm walks what
+  each package declares.
 - An edge is created by name; a range the workspace version does not satisfy
   (which the package manager would install from the registry) still counts.

@@ -61,6 +61,7 @@ src/
 ├── workspace.rs         # Monorepo graph: workspace discovery, edges, --filter
 ├── task_runner.rs       # Topological, concurrent script runner over the graph
 ├── affected.rs          # git diff since a ref → changed packages (--affected, [ref])
+├── lockfile_diff.rs     # per-package impact of a pnpm/npm lockfile change
 ├── workspace_cli.rs     # `fnpm run -r/--filter` and `fnpm graph` (human + JSON)
 ├── package_manager.rs   # Package manager trait + supply-chain gate
 └── package_managers/    # npm, yarn, pnpm, bun, deno

@@ -397,3 +397,46 @@ fn affected_errors_are_clear() {
         .failure()
         .stderr(predicates::str::contains("--affected"));
 }
+
+#[test]
+fn a_lockfile_change_affects_only_the_packages_it_resolves_for() {
+    let Some(dir) = git_monorepo() else { return };
+    let lock = |loose_envify: &str| {
+        json!({
+            "name": "root",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {"name": "root", "workspaces": ["apps/*", "packages/*"]},
+                "apps/web": {"name": "web", "dependencies": {"@acme/ui": "*"}},
+                "apps/docs": {"name": "docs"},
+                "packages/ui": {"name": "@acme/ui", "version": "1.0.0", "dependencies": {"react": "^18"}},
+                "node_modules/@acme/ui": {"resolved": "packages/ui", "link": true},
+                "node_modules/react": {"version": "18.2.0", "dependencies": {"loose-envify": "^1.1.0"}},
+                "node_modules/loose-envify": {"version": loose_envify}
+            }
+        })
+    };
+    write_json(&dir.path().join("package-lock.json"), lock("1.4.0"));
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "lockfile"]);
+    git(dir.path(), &["branch", "-f", "main"]);
+
+    // Only a transitive dependency of ui moves.
+    write_json(&dir.path().join("package-lock.json"), lock("1.4.1"));
+    let output = fnpm(dir.path())
+        .args(["graph", "--affected", "--base", "main", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    // ui through the lockfile, web because it depends on ui; docs untouched.
+    assert_eq!(report["order"], json!(["@acme/ui", "web"]));
+    let changes = &report["changes"][0];
+    assert_eq!(changes["global_changes"], json!([]));
+    assert_eq!(changes["changed_packages"], json!([]));
+    assert_eq!(
+        changes["lockfiles"],
+        json!([{"file": "package-lock.json", "packages": ["@acme/ui"]}])
+    );
+}

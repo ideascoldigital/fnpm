@@ -6,7 +6,9 @@
 //! unstaged and untracked changes), or a commit with `--head`. A file belongs
 //! to the workspace package whose directory contains it (the deepest one).
 //! A change to a root file that every package builds with (the lockfile, the
-//! root `package.json`, `tsconfig*.json`, ...) changes every package.
+//! root `package.json`, `tsconfig*.json`, ...) changes every package, except
+//! `pnpm-lock.yaml` and `package-lock.json`, which are compared per package
+//! (see `lockfile_diff`).
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -14,6 +16,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::lockfile_diff::{self, Impact};
 use crate::workspace::{glob_segment, Workspace};
 
 /// Root files that every package depends on.
@@ -54,6 +57,21 @@ pub struct Changes {
     pub changed_packages: Vec<String>,
     /// Changed root files that change every package.
     pub global_changes: Vec<String>,
+    /// Changed lockfiles compared per package.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lockfiles: Vec<LockfileImpact>,
+}
+
+/// What a changed lockfile did to the workspace packages.
+#[derive(Debug, Clone, Serialize)]
+pub struct LockfileImpact {
+    pub file: String,
+    /// Packages whose resolved dependencies changed.
+    pub packages: Vec<String>,
+    /// Set when the change could not be narrowed down: every package is
+    /// affected, and this says why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affects_all_because: Option<String>,
 }
 
 impl Changes {
@@ -61,7 +79,11 @@ impl Changes {
     /// changed.
     pub fn packages(&self, ws: &Workspace) -> BTreeSet<String> {
         if self.global_changes.is_empty() {
-            self.changed_packages.iter().cloned().collect()
+            self.changed_packages
+                .iter()
+                .chain(self.lockfiles.iter().flat_map(|l| l.packages.iter()))
+                .cloned()
+                .collect()
         } else {
             ws.packages.iter().map(|p| p.name.clone()).collect()
         }
@@ -188,13 +210,20 @@ pub fn changes(ws: &Workspace, base: &str, head: Option<&str>) -> Result<Changes
     let mut changed_files = Vec::new();
     let mut changed_packages = BTreeSet::new();
     let mut global_changes = Vec::new();
+    let mut lockfiles = Vec::new();
     for file in files {
         let Some(rel) = relative_to_root(&toplevel, &ws.root, &file) else {
             continue;
         };
-        // A root file never belongs to a member below the root, so a global
-        // file changes everything even when the root itself is a member.
-        if is_global(&rel) {
+        if lockfile_diff::is_supported(&rel) {
+            let lockfile = lockfile_impact(ws, &rel, &file, &toplevel, &merge_base, head);
+            if lockfile.affects_all_because.is_some() {
+                global_changes.push(rel.clone());
+            }
+            lockfiles.push(lockfile);
+        } else if is_global(&rel) {
+            // A root file never belongs to a member below the root, so a
+            // global file changes everything even when the root is a member.
             global_changes.push(rel.clone());
         }
         if let Some(name) = owner(ws, &rel) {
@@ -210,7 +239,56 @@ pub fn changes(ws: &Workspace, base: &str, head: Option<&str>) -> Result<Changes
         changed_files,
         changed_packages: changed_packages.into_iter().collect(),
         global_changes,
+        lockfiles,
     })
+}
+
+/// Compare a changed lockfile at the merge base with the head.
+fn lockfile_impact(
+    ws: &Workspace,
+    rel: &str,
+    git_path: &str,
+    toplevel: &Path,
+    merge_base: &str,
+    head: Option<&str>,
+) -> LockfileImpact {
+    let everything = |why: String| LockfileImpact {
+        file: rel.to_string(),
+        packages: Vec::new(),
+        affects_all_because: Some(why),
+    };
+    let Some(old) = git_show(toplevel, merge_base, git_path) else {
+        return everything(format!("{rel} is new"));
+    };
+    let new = match head {
+        Some(head) => git_show(toplevel, head, git_path),
+        None => std::fs::read_to_string(ws.root.join(rel)).ok(),
+    };
+    let Some(new) = new else {
+        return everything(format!("{rel} was removed"));
+    };
+    match lockfile_diff::impact(rel, &old, &new) {
+        Impact::Everything(why) => everything(why),
+        Impact::Importers(paths) => LockfileImpact {
+            file: rel.to_string(),
+            // Importers that are no longer workspace packages are left out.
+            packages: ws
+                .packages
+                .iter()
+                .filter(|p| paths.contains(&p.path))
+                .map(|p| p.name.clone())
+                .collect(),
+            affects_all_because: None,
+        },
+    }
+}
+
+/// A file's content at a commit, or `None` when it does not exist there.
+fn git_show(toplevel: &Path, commit: &str, git_path: &str) -> Option<String> {
+    let out = git(toplevel, &["show", &format!("{commit}:{git_path}")]).ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// `file` (relative to the git top level) relative to the workspace root,

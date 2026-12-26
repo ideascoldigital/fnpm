@@ -40,7 +40,8 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 | `src/adapt.rs` | `fnpm adapt`: AST usage scan → anti-corruption layer (port + adapter) generation |
 | `src/ai_review.rs` | Optional local Ollama review of generated layers (advisory only; `--ai` flag or `ai.enabled` config) |
 | `src/workspace.rs` | Monorepo graph: discovers members from `pnpm-workspace.yaml` / `package.json` `workspaces` / `deno.json`, edges, pnpm-style `--filter` selectors |
-| `src/affected.rs` | Packages changed since a git ref (merge base → working tree or `--head`); root lockfile/manifest changes affect every package |
+| `src/affected.rs` | Packages changed since a git ref (merge base → working tree or `--head`); root manifest/config changes affect every package |
+| `src/lockfile_diff.rs` | Per-package impact of a `pnpm-lock.yaml` / `package-lock.json` change (walks each importer's resolved tree; falls back to every package) |
 | `src/task_runner.rs` | Runs a script over workspace packages in topological order with bounded concurrency |
 | `src/workspace_cli.rs` | `fnpm run -r/--filter` and `fnpm graph` commands (human + `fnpm/v1` JSON) |
 | `src/detector.rs` | Package manager detection via lockfiles |

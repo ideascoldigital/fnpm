@@ -64,7 +64,7 @@ fn select(
     Ok(selected.intersection(&affected).cloned().collect())
 }
 
-/// One line per change set the selection used.
+/// One line per change set the selection used, plus one per lockfile.
 fn print_changes(ws: &Workspace, selected: usize) {
     for c in ws.recorded_changes() {
         let short = &c.merge_base[..c.merge_base.len().min(8)];
@@ -88,6 +88,14 @@ fn print_changes(ws: &Workspace, selected: usize) {
             global,
             selected
         );
+        for lock in &c.lockfiles {
+            let effect = match &lock.affects_all_because {
+                Some(why) => format!("every package ({why})"),
+                None if lock.packages.is_empty() => "no package".to_string(),
+                None => lock.packages.join(", "),
+            };
+            say!("  {} {} → {}", "lockfile".dimmed(), lock.file, effect);
+        }
     }
 }
 

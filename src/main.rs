@@ -20,6 +20,7 @@ pub mod doctor;
 pub mod drama_animation;
 pub mod exec_intercept;
 pub mod hooks;
+pub mod lockfile_diff;
 pub mod mcp;
 pub mod output;
 pub mod package_manager;

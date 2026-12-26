@@ -283,6 +283,7 @@ src/
 ├── workspace.rs         # Monorepo workspace graph and --filter selectors
 ├── task_runner.rs       # Runs a script across workspace packages in order
 ├── affected.rs          # Packages changed since a git ref (--affected, [ref])
+├── lockfile_diff.rs     # Which packages a pnpm/npm lockfile change touches
 ├── package_manager.rs   # Package manager trait
 └── package_managers/    # npm, yarn, pnpm, bun, deno implementations
 ```
