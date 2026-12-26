@@ -153,7 +153,8 @@ afterwards to audit what landed in `node_modules`.
     "adapter": "src/adapters/axios/axios.adapter.ts",
     "index": "src/adapters/axios/index.ts"
   },
-  "ai_review": null                   // or { "status": "ok" | "skipped", "model", "suggestions" | "error" }
+  "ai_review": null,                  // or { "status": "ok" | "skipped", "model", "suggestions" | "error" }
+  "next_steps": ["Read … they mirror the package API one-to-one", "Reshape … toward the project's domain …", "Point the files in importing_files at …"]
 }
 ```
 

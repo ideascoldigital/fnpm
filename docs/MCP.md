@@ -44,6 +44,7 @@ every tool also accepts a `cwd` argument to target another project.
 | `scan_installed` | `prod_only`, `depth` (0-5), `max_risk`, `cwd` | Audit what is in `node_modules` |
 | `allow_package` | `package` as `name@exact-version` (required), `reason` (required), `cwd` | Record a reviewed exception |
 | `list_allowed` | `cwd` | List reviewed exceptions |
+| `adapt_package` | `package` (required), `cwd` | Generate a port + adapter from the project's usage of a package (`fnpm adapt`); never overwrites |
 | `package_age` | `package` (required), `spec` (default `latest`), `cwd` | Publish age of a version vs `minimum_release_age` |
 
 `max_risk` is one of `safe`, `low` (default), `medium`, `high`, `critical`.
@@ -52,6 +53,13 @@ Every project tool returns the [`fnpm/v1` report](AGENTS.md#report-schema-fnpmv1
 as `structuredContent`, with the same JSON as text content for clients that
 only read text. Findings include the rule, the file and line inside the
 package, a snippet and the surrounding source lines.
+
+`adapt_package` returns the [`fnpm adapt --json` document](AGENTS.md#report-schema-fnpmv1)
+(usage, generated paths, `importing_files`, `next_steps`). The generated code
+mirrors the package API one-to-one; `next_steps` tells the agent to review it
+and reshape it toward the project's domain, which is the agent's job, not an
+extra model's. If any target file exists, nothing is written and the result is
+`isError: true` with `ok: false` and the conflict in `error`.
 
 `package_age` returns `{ package, spec, outcome, version, age_minutes,
 required_minutes, reason }` with `outcome` = `ok`, `too_new` or `unknown`.

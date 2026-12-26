@@ -30,8 +30,8 @@ never rely on prompts: without a TTY, or with `--yes`, fnpm blocks anything abov
 Do not use `--no-audit` to get past a block. Full reference: docs/AGENTS.md.
 
 MCP: `fnpm mcp` runs a stdio MCP server with the tools audit_package,
-add_package, install, scan_installed, allow_package, list_allowed and
-package_age (register with `claude mcp add fnpm -- fnpm mcp`). A blocked
+add_package, install, scan_installed, allow_package, list_allowed,
+adapt_package and package_age (register with `claude mcp add fnpm -- fnpm mcp`). A blocked
 result has `isError: false` and `decision: "blocked"`. See docs/MCP.md.
 
 Claude Code plugin (`/plugin marketplace add ideascoldigital/fnpm`, then

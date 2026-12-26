@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "fnpm",
-  "description": "Install JavaScript packages through fnpm's supply-chain audit. Registers the fnpm MCP server, a skill that teaches the audit-review-install loop, and a PreToolUse hook that denies direct npm/pnpm/yarn/bun/deno installs and asks the user before a security exception is recorded. Requires the fnpm binary on PATH.",
+  "description": "Install JavaScript packages through fnpm's supply-chain audit. Registers the fnpm MCP server, a skill that teaches the audit-review-install loop, a skill that wraps a dependency in an anti-corruption layer and reviews it, and a PreToolUse hook that denies direct npm/pnpm/yarn/bun/deno installs and asks the user before a security exception is recorded. Requires the fnpm binary on PATH.",
   "author": {
     "name": "Ideascol Digital",
     "url": "https://github.com/ideascoldigital"

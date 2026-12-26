@@ -1628,6 +1628,41 @@ fn project_relative(path: &Path) -> String {
         .join("/")
 }
 
+/// What to do with a freshly generated layer. The same review the optional
+/// Ollama step asks for, so an agent driving fnpm can do it itself.
+fn adapt_next_steps(package_name: &str, layer: &adapt::GeneratedLayer) -> Vec<String> {
+    let adapter = project_relative(&layer.adapter_path);
+    let module_dir = layer
+        .index_path
+        .parent()
+        .map(project_relative)
+        .unwrap_or_default();
+    let mut steps = Vec::new();
+    match &layer.port_path {
+        Some(port) => {
+            let port = project_relative(port);
+            steps.push(format!(
+                "Read {port} and {adapter}: they mirror the package API one-to-one"
+            ));
+            steps.push(format!(
+                "Reshape {port} toward the project's domain: domain names for the port and its members; merge, split or hide members for cohesion; replace '{package_name}' types with the project's own"
+            ));
+        }
+        None => {
+            steps.push(format!(
+                "Read {adapter}: the adapter object is the boundary and mirrors the package API one-to-one"
+            ));
+            steps.push(format!(
+                "Reshape {adapter} toward the project's domain: domain names for its members; merge, split or hide members for cohesion"
+            ));
+        }
+    }
+    steps.push(format!(
+        "Point the files in importing_files at {module_dir} instead of '{package_name}'"
+    ));
+    steps
+}
+
 fn adapt_layer(package_spec: &str, ai_requested: bool) -> Result<serde_json::Value> {
     let config = Config::load()?;
     let adapter_dir = config.get_adapter_dir();
@@ -1668,9 +1703,13 @@ fn adapt_layer(package_spec: &str, ai_requested: bool) -> Result<serde_json::Val
         },
         "generated": null,
         "ai_review": null,
+        "next_steps": [],
     });
 
     if !report.has_usage() {
+        doc["next_steps"] = serde_json::json!([format!(
+            "Import '{package_name}' in the project's source files, then run fnpm adapt again"
+        )]);
         say!(
             "\n{}",
             format!(
@@ -1720,6 +1759,7 @@ fn adapt_layer(package_spec: &str, ai_requested: bool) -> Result<serde_json::Val
         "adapter": project_relative(&layer.adapter_path),
         "index": project_relative(&layer.index_path),
     });
+    doc["next_steps"] = serde_json::json!(adapt_next_steps(package_name, &layer));
 
     say!(
         "\n{}",
