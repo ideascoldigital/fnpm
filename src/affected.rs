@@ -169,6 +169,13 @@ pub fn changes(ws: &Workspace, base: &str, head: Option<&str>) -> Result<Changes
     let toplevel = PathBuf::from(toplevel);
     let toplevel = std::fs::canonicalize(&toplevel).unwrap_or(toplevel);
 
+    // A ref is a git argument: one that looks like an option (git refuses
+    // such names anyway) could smuggle a flag into `git diff`.
+    for reference in std::iter::once(base).chain(head) {
+        if reference.is_empty() || reference.starts_with('-') {
+            bail!("invalid git ref {reference:?}");
+        }
+    }
     if verify_commit(&toplevel, base)?.is_none() {
         bail!("unknown git ref {base:?}");
     }
@@ -450,6 +457,14 @@ mod tests {
         let dir = repo();
         let err = changes(&ws(&dir), "nope", None).unwrap_err().to_string();
         assert!(err.contains("unknown git ref \"nope\""), "{err}");
+        for bad in ["--output=/tmp/x", "-p", ""] {
+            let err = changes(&ws(&dir), "main", Some(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("invalid git ref"), "{bad}: {err}");
+            let err = changes(&ws(&dir), bad, None).unwrap_err().to_string();
+            assert!(err.contains("invalid git ref"), "{bad}: {err}");
+        }
     }
 
     #[test]

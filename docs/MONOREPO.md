@@ -273,6 +273,15 @@ verified before it is decompressed, and decompression stops at 4 GiB.
 Artifacts written by another fnpm format version are refused (a warning;
 the task runs and uploads a fresh one).
 
+## MCP
+
+`fnpm mcp` exposes the same commands to agents ([MCP.md](MCP.md)):
+`workspace_graph` is `fnpm graph`, `run_script` is `fnpm run <script> -r`
+(or `--filter` / `--affected` when given), both with `filter`, `affected`,
+`base` and `head`; `run_script` adds `dry_run`, `cache`, `concurrency`,
+`parallel` and `keep_going`. They return the reports below as
+`structuredContent`; a failed task makes the call `isError: true`.
+
 ## JSON (`--json`)
 
 `fnpm graph --json`:
@@ -317,7 +326,8 @@ the task runs and uploads a fresh one).
   "dry_run": false,
   "tasks": [
     { "package": "@acme/ui", "path": "packages/ui", "command": "tsc", "depends_on": [],
-      "status": "failed", "exit_code": 2, "duration_ms": 1830, "error": "exited with code 2" },
+      "status": "failed", "exit_code": 2, "duration_ms": 1830, "error": "exited with code 2",
+      "output_tail": ["src/button.tsx(4,7): error TS2322: Type 'string' is not assignable to type 'number'."] },
     { "package": "web", "path": "apps/web", "command": "vite build", "depends_on": ["@acme/ui"],
       "status": "skipped", "duration_ms": 0, "error": "a task it depends on did not succeed" }
   ],
@@ -329,6 +339,9 @@ the task runs and uploads a fresh one).
 ```
 
 `status` is `success`, `failed`, `skipped`, or `planned` with `--dry-run`.
+A failed task carries `output_tail`: the last 50 lines it printed (stdout and
+stderr in order), so the report alone says why it failed. In JSON mode tasks
+always run with piped output, even with `--concurrency 1`.
 With `--cache`, each task adds `"cache": "hit"` (restored) or `"miss"` (ran;
 stored if it succeeded), its `cache_key`, and for a hit `"cache_source":
 "local"` or `"remote"`; `summary.cached` counts the hits and

@@ -32,7 +32,7 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 | `src/output.rs` | `--json` / `--yes` modes, `say!` macro, `Blocked` error and exit codes |
 | `src/report.rs` | `fnpm/v1` JSON report and the `--max-risk` policy |
 | `src/release_age.rs` | `minimum_release_age`: native PM flags + npm range resolution |
-| `src/mcp.rs` | `fnpm mcp`: stdio MCP server; tools run `fnpm … --json --yes` as child processes |
+| `src/mcp.rs` | `fnpm mcp`: stdio MCP server; tools run `fnpm … --json --yes` as child processes (incl. `workspace_graph` / `run_script` for monorepos) |
 | `src/agent_hook.rs` | `fnpm hook claude-code` (hidden): Claude Code PreToolUse hook; shell-command classifier that denies direct PM installs |
 | `plugins/fnpm/` | Claude Code plugin (MCP server, `fnpm` skill, hook); marketplace in `.claude-plugin/marketplace.json` |
 | `src/security.rs` | Security scanner: install scripts, source code analysis, behavioral chains |

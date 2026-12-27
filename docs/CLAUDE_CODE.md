@@ -6,7 +6,7 @@ It bundles four things:
 
 | Part | What it does |
 |------|--------------|
-| MCP server | Runs `fnpm mcp`: the tools `audit_package`, `add_package`, `install`, `scan_installed`, `allow_package`, `list_allowed`, `adapt_package`, `package_age` ([MCP.md](MCP.md)) |
+| MCP server | Runs `fnpm mcp`: the tools `audit_package`, `add_package`, `install`, `scan_installed`, `allow_package`, `list_allowed`, `adapt_package`, `workspace_graph`, `run_script`, `package_age` ([MCP.md](MCP.md)) |
 | Skill `fnpm` | Teaches the loop: audit, read the `fnpm/v1` report, stop and show the findings on a block, install |
 | Skill `fnpm-adapt` | Wraps a dependency in an anti-corruption layer: `adapt_package` generates the port + adapter, then Claude reviews and reshapes them toward your domain (no Ollama needed) |
 | `PreToolUse` hook | Denies direct installs in Bash and names the fnpm command to run instead; asks you before a security exception is recorded |
