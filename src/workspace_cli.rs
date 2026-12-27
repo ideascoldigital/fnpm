@@ -181,6 +181,9 @@ struct TaskReport {
     cache_source: Option<task_runner::CacheSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_key: Option<String>,
+    /// Last lines a failed task printed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    output_tail: Vec<String>,
 }
 
 #[derive(Serialize, Default)]
@@ -360,6 +363,7 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
                     }
                 }),
                 cache_source: source,
+                output_tail: Vec::new(),
             })
             .collect()
     } else if tasks.is_empty() {
@@ -446,6 +450,7 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
                     cache: o.cache,
                     cache_source: o.cache_source,
                     cache_key: t.cache_key.clone().filter(|_| cache),
+                    output_tail: o.output_tail.clone(),
                 })
                 .collect(),
             missing_script: missing,

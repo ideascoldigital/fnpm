@@ -203,7 +203,7 @@ fnpm add sharp --yes --json              # install; reviewed exception no longer
 fnpm scan --max-risk medium              # CI gate: exit 2 if node_modules has worse
 ```
 
-For agents that speak the Model Context Protocol, `fnpm mcp` exposes the same workflow as tools (`audit_package`, `add_package`, `allow_package`, `scan_installed`, …):
+For agents that speak the Model Context Protocol, `fnpm mcp` exposes the same workflow as tools (`audit_package`, `add_package`, `allow_package`, `scan_installed`, …), plus `workspace_graph` and `run_script` for monorepos:
 
 ```bash
 claude mcp add fnpm -- fnpm mcp

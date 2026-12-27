@@ -208,3 +208,77 @@ fn adapt_package_generates_the_layer_and_says_what_to_review() {
     assert_eq!(again["isError"], true, "{again}");
     assert_eq!(again["structuredContent"]["ok"], false);
 }
+
+fn npm_available() -> bool {
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    Command::new(npm)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A two-package npm workspace: `app` depends on `lib`; `app`'s test fails.
+fn workspace() -> TempDir {
+    let dir = project(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    let write = |rel: &str, body: Value| {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body.to_string()).unwrap();
+    };
+    write(
+        "packages/lib/package.json",
+        json!({"name": "lib", "version": "1.0.0", "scripts": {
+            "build": "node -e \"require('fs').writeFileSync('out.txt', 'lib')\"",
+            "test": "node -e \"\""
+        }}),
+    );
+    write(
+        "packages/app/package.json",
+        json!({"name": "app", "version": "1.0.0", "dependencies": {"lib": "1.0.0"}, "scripts": {
+            "build": "node -e \"require('fs').readFileSync('../lib/out.txt')\"",
+            "test": "node -e \"console.log('running app tests'); console.error('expected 2, got 3'); process.exit(3)\""
+        }}),
+    );
+    dir
+}
+
+#[test]
+fn workspace_graph_and_run_script_over_stdio() {
+    if !npm_available() {
+        eprintln!("npm not found; skipping");
+        return;
+    }
+    let dir = workspace();
+    let mut client = McpClient::start(&dir);
+    client.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+
+    let graph = client.call("workspace_graph", json!({}));
+    assert_eq!(graph["isError"], false, "{graph}");
+    let report = &graph["structuredContent"];
+    assert_eq!(report["command"], "graph");
+    assert_eq!(report["order"], json!(["lib", "app"]));
+
+    // The plan, then the real run: lib builds before app reads its output.
+    let plan = client.call("run_script", json!({ "script": "build", "dry_run": true }));
+    assert_eq!(plan["structuredContent"]["dry_run"], true, "{plan}");
+    assert!(!dir.path().join("packages/lib/out.txt").exists());
+    let built = client.call("run_script", json!({ "script": "build" }));
+    assert_eq!(built["isError"], false, "{built}");
+    assert_eq!(built["structuredContent"]["summary"]["success"], 2);
+    assert!(dir.path().join("packages/lib/out.txt").exists());
+
+    // A failing task: tool error, and its output is in the report.
+    let tested = client.call("run_script", json!({ "script": "test", "filter": ["app"] }));
+    assert_eq!(tested["isError"], true, "{tested}");
+    let tasks = tested["structuredContent"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["status"], "failed");
+    assert_eq!(tasks[0]["exit_code"], 3);
+    let tail: Vec<&str> = tasks[0]["output_tail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(tail.contains(&"expected 2, got 3"), "{tail:?}");
+}

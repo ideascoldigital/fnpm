@@ -31,7 +31,10 @@ Review loop: (1) audit_package to scan without installing; (2) if the result is 
 (3) only for packages you reviewed and judged safe, allow_package with name@exact-version and a concrete reason; (4) add_package to install, which is audited again. \
 A blocked result is not an error: never work around it by installing with another tool or by skipping the audit. \
 After install, use scan_installed to audit what the lockfile brought in. package_age tells how old a version is (minimum_release_age refuses fresh releases). \
-To isolate a dependency behind the project's own interface, adapt_package generates a port + adapter from how the code uses it; then read the generated files and reshape them toward the project's domain as its next_steps say.";
+To isolate a dependency behind the project's own interface, adapt_package generates a port + adapter from how the code uses it; then read the generated files and reshape them toward the project's domain as its next_steps say. \
+In a monorepo, workspace_graph lists the workspace packages, their dependencies and the build order (affected: only what changed since a git ref, plus its dependents); \
+run_script runs one of the project's own package.json scripts over them, dependencies first (dry_run to see the plan; cache to restore tasks whose inputs did not change). \
+It never installs anything and is not for scripts that never end (dev servers, watchers).";
 
 // ---------------------------------------------------------------------------
 // Child process runner
@@ -280,6 +283,41 @@ impl<R: Runner> Server<R> {
                 vec!["adapt".to_string(), "--".to_string(), package.to_string()]
             }
             "package_age" => return self.package_age(args, &cwd),
+            "workspace_graph" => {
+                let mut a = vec!["graph".to_string()];
+                push_selection(&mut a, args)?;
+                a
+            }
+            "run_script" => {
+                let script = required_str(args, "script")?;
+                validate_script_name(script)?;
+                let mut a = vec!["run".to_string()];
+                if !push_selection(&mut a, args)? {
+                    a.push("--recursive".to_string());
+                }
+                if let Some(n) = args.get("concurrency") {
+                    let n = n
+                        .as_u64()
+                        .filter(|n| (1..=256).contains(n))
+                        .ok_or_else(|| {
+                            invalid_params("concurrency must be an integer from 1 to 256")
+                        })?;
+                    a.push(format!("--concurrency={n}"));
+                }
+                for (key, flag) in [
+                    ("parallel", "--parallel"),
+                    ("keep_going", "--no-bail"),
+                    ("dry_run", "--dry-run"),
+                    ("cache", "--cache"),
+                ] {
+                    if opt_bool(args, key)? {
+                        a.push(flag.to_string());
+                    }
+                }
+                a.push("--".to_string());
+                a.push(script.to_string());
+                a
+            }
             other => return Err(invalid_params(format!("unknown tool: {other}"))),
         };
 
@@ -483,6 +521,80 @@ fn opt_bool(args: &Map<String, Value>, key: &str) -> Result<bool, RpcError> {
     }
 }
 
+fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, RpcError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(invalid_params(format!("'{key}' must be a string"))),
+    }
+}
+
+/// Append the workspace selection (`filter`, `affected`, `base`, `head`).
+/// Returns whether it narrows the packages (else a run covers them all).
+fn push_selection(out: &mut Vec<String>, args: &Map<String, Value>) -> Result<bool, RpcError> {
+    let mut narrowed = false;
+    match args.get("filter") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let selector = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                    .ok_or_else(|| {
+                        invalid_params("filter must be a list of non-empty selectors")
+                    })?;
+                // One argument, so a selector can never be read as a flag.
+                out.push(format!("--filter={selector}"));
+                narrowed = true;
+            }
+        }
+        Some(_) => return Err(invalid_params("filter must be a list of selectors")),
+    }
+    let affected = opt_bool(args, "affected")?;
+    if affected {
+        out.push("--affected".to_string());
+        narrowed = true;
+    }
+    if let Some(base) = opt_str(args, "base")? {
+        if !affected {
+            return Err(invalid_params("base needs affected: true"));
+        }
+        validate_git_ref(base)?;
+        out.push(format!("--base={base}"));
+    }
+    if let Some(head) = opt_str(args, "head")? {
+        validate_git_ref(head)?;
+        out.push(format!("--head={head}"));
+    }
+    Ok(narrowed)
+}
+
+fn validate_git_ref(reference: &str) -> Result<(), RpcError> {
+    if reference.is_empty()
+        || reference.starts_with('-')
+        || reference
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid_params(format!("invalid git ref: {reference:?}")));
+    }
+    Ok(())
+}
+
+fn validate_script_name(script: &str) -> Result<(), RpcError> {
+    if script.trim().is_empty()
+        || script.starts_with('-')
+        || script.len() > 200
+        || script.chars().any(char::is_control)
+    {
+        return Err(invalid_params(format!(
+            "script must be a package.json script name, got {script:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn push_max_risk(out: &mut Vec<String>, args: &Map<String, Value>) -> Result<(), RpcError> {
     match args.get("max_risk") {
         None | Some(Value::Null) => Ok(()),
@@ -586,6 +698,46 @@ fn max_risk_schema(default_note: &str) -> Value {
         "enum": RISK_LEVELS,
         "description": format!("Highest risk level accepted without review. {default_note}")
     })
+}
+
+fn selection_schema() -> Map<String, Value> {
+    let mut props = Map::new();
+    props.insert("filter".into(), json!({
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "pnpm-style selectors, each one a package set: name or glob (@scope/*), ./dir, {dir}, name... (with its dependencies), ...name (with its dependents), ^ (excluding itself), !name (exclude), [ref] (changed since a git ref)."
+    }));
+    props.insert("affected".into(), json!({
+        "type": "boolean",
+        "description": "Only packages changed since base (merge base to the working tree, or to head) and the packages that depend on them. Root manifests, config and lockfile changes are taken into account."
+    }));
+    props.insert("base".into(), json!({
+        "type": "string",
+        "description": "Git ref affected compares with. Default: the PR target on GitHub Actions, else main/master. Needs affected: true."
+    }));
+    props.insert(
+        "head".into(),
+        json!({
+            "type": "string",
+            "description": "Compare with this commit instead of the working tree."
+        }),
+    );
+    props.insert("cwd".into(), json!({
+        "type": "string",
+        "description": "Any directory inside the monorepo. Defaults to the directory the server was started in."
+    }));
+    props
+}
+
+fn run_script_properties() -> Map<String, Value> {
+    let mut props = selection_schema();
+    props.insert("script".into(), json!({ "type": "string", "description": "Script name from package.json, e.g. build, test, lint." }));
+    props.insert("dry_run".into(), json!({ "type": "boolean", "description": "Plan only: list the tasks in order (with cache, predict hits) without running anything." }));
+    props.insert("cache".into(), json!({ "type": "boolean", "description": "Restore tasks whose inputs did not change (outputs and log) from the local cache, or the remote one when FNPM_REMOTE_CACHE_URL is set, and cache successful ones." }));
+    props.insert("concurrency".into(), json!({ "type": "integer", "minimum": 1, "maximum": 256, "description": "Tasks at the same time. Default: number of CPUs." }));
+    props.insert("parallel".into(), json!({ "type": "boolean", "description": "Ignore the dependency order and start every task at once." }));
+    props.insert("keep_going".into(), json!({ "type": "boolean", "description": "Keep running independent tasks after a failure." }));
+    props
 }
 
 fn packages_schema() -> Value {
@@ -700,6 +852,29 @@ pub fn tool_definitions() -> Value {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "workspace_graph",
+            "title": "Show the monorepo's packages and build order",
+            "description": "Read the monorepo's workspace (pnpm-workspace.yaml, package.json workspaces or deno.json) without changing anything. Returns an fnpm/v1 graph report: packages (name, path, version, scripts, internal dependencies and dependents), order (dependencies first; empty with a warning when there is a cycle) and, with affected or [ref] selectors, changes (changed files, changed packages and why).",
+            "inputSchema": {
+                "type": "object",
+                "properties": selection_schema(),
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "run_script",
+            "title": "Run a script across the monorepo",
+            "description": "Run one of the project's own package.json scripts in the workspace packages, dependencies first, with bounded concurrency (fnpm run -r / --filter). Without filter or affected: every package that defines the script. Returns an fnpm/v1 run report: tasks (package, status, exit_code, duration_ms, cache hit/miss, output_tail with the last lines a failed task printed), missing_script and summary. A failed task makes isError true; tasks after it are skipped unless keep_going. Use dry_run to see the plan, and which tasks the cache would restore, before running. Scripts are project code with full access: run only what the user asked for, and never scripts that do not end (dev servers, watchers).",
+            "inputSchema": {
+                "type": "object",
+                "properties": run_script_properties(),
+                "required": ["script"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true }
         },
         {
             "name": "package_age",
@@ -890,6 +1065,8 @@ mod tests {
                 "allow_package",
                 "list_allowed",
                 "adapt_package",
+                "workspace_graph",
+                "run_script",
                 "package_age"
             ]
         );
@@ -971,6 +1148,144 @@ mod tests {
         // Blocked is a normal result, not a tool error.
         assert_eq!(reply["result"]["isError"], false);
         assert_eq!(reply["result"]["structuredContent"]["decision"], "blocked");
+    }
+
+    const RUN_REPORT: &str = r#"{"schema":"fnpm/v1","command":"run","ok":true,"script":"build","tasks":[],"summary":{"total":0}}"#;
+
+    fn args_of(fake: &FakeRunner, n: usize) -> Vec<String> {
+        fake.calls.borrow()[n].0.clone()
+    }
+
+    #[test]
+    fn workspace_graph_passes_the_selection_as_single_arguments() {
+        let fake =
+            FakeRunner::answering(0, r#"{"schema":"fnpm/v1","command":"graph","ok":true}"#, "");
+        let srv = server(&fake);
+        let reply = srv
+            .handle_message(&call("workspace_graph", json!({})))
+            .unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        assert_eq!(args_of(&fake, 0), vec!["graph", "--json", "--yes"]);
+
+        srv.handle_message(&call(
+            "workspace_graph",
+            json!({ "filter": ["web...", "!@acme/docs", "[origin/main]"], "affected": true, "base": "origin/main", "head": "HEAD~1" }),
+        ))
+        .unwrap();
+        assert_eq!(
+            args_of(&fake, 1),
+            vec![
+                "graph",
+                "--filter=web...",
+                "--filter=!@acme/docs",
+                "--filter=[origin/main]",
+                "--affected",
+                "--base=origin/main",
+                "--head=HEAD~1",
+                "--json",
+                "--yes"
+            ]
+        );
+    }
+
+    #[test]
+    fn run_script_defaults_to_every_package_and_ends_options() {
+        let fake = FakeRunner::answering(0, RUN_REPORT, "");
+        let srv = server(&fake);
+        srv.handle_message(&call("run_script", json!({ "script": "build" })))
+            .unwrap();
+        assert_eq!(
+            args_of(&fake, 0),
+            vec!["run", "--recursive", "--json", "--yes", "--", "build"]
+        );
+
+        srv.handle_message(&call(
+            "run_script",
+            json!({
+                "script": "test",
+                "affected": true,
+                "cache": true,
+                "dry_run": true,
+                "keep_going": true,
+                "parallel": true,
+                "concurrency": 4
+            }),
+        ))
+        .unwrap();
+        assert_eq!(
+            args_of(&fake, 1),
+            vec![
+                "run",
+                "--affected",
+                "--concurrency=4",
+                "--parallel",
+                "--no-bail",
+                "--dry-run",
+                "--cache",
+                "--json",
+                "--yes",
+                "--",
+                "test"
+            ]
+        );
+
+        // A filter narrows the run: no --recursive.
+        srv.handle_message(&call(
+            "run_script",
+            json!({ "script": "lint", "filter": ["./apps/*"] }),
+        ))
+        .unwrap();
+        assert_eq!(
+            args_of(&fake, 2),
+            vec!["run", "--filter=./apps/*", "--json", "--yes", "--", "lint"]
+        );
+    }
+
+    #[test]
+    fn failed_run_is_a_tool_error_with_its_report() {
+        let failed = r#"{"schema":"fnpm/v1","command":"run","ok":false,"script":"build","tasks":[{"package":"ui","status":"failed","exit_code":1,"output_tail":["error TS2322"]}]}"#;
+        let fake = FakeRunner::answering(1, failed, "ui | error TS2322\n");
+        let reply = server(&fake)
+            .handle_message(&call("run_script", json!({ "script": "build" })))
+            .unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(
+            reply["result"]["structuredContent"]["tasks"][0]["output_tail"][0],
+            "error TS2322"
+        );
+    }
+
+    #[test]
+    fn workspace_arguments_are_validated_before_spawning() {
+        let fake = FakeRunner::answering(0, RUN_REPORT, "");
+        let srv = server(&fake);
+        let bad = [
+            ("run_script", json!({})),
+            ("run_script", json!({ "script": "" })),
+            ("run_script", json!({ "script": "--help" })),
+            ("run_script", json!({ "script": "build\nrm" })),
+            ("run_script", json!({ "script": "build", "concurrency": 0 })),
+            (
+                "run_script",
+                json!({ "script": "build", "concurrency": "4" }),
+            ),
+            ("run_script", json!({ "script": "build", "cache": "yes" })),
+            ("workspace_graph", json!({ "filter": "web" })),
+            ("workspace_graph", json!({ "filter": [""] })),
+            ("workspace_graph", json!({ "filter": [1] })),
+            ("workspace_graph", json!({ "base": "main" })),
+            (
+                "workspace_graph",
+                json!({ "affected": true, "base": "--output=/tmp/x" }),
+            ),
+            ("workspace_graph", json!({ "head": "-p" })),
+            ("workspace_graph", json!({ "head": "a b" })),
+        ];
+        for (tool, arguments) in bad {
+            let reply = srv.handle_message(&call(tool, arguments.clone())).unwrap();
+            assert_eq!(error_code(&reply), INVALID_PARAMS, "{tool} {arguments}");
+        }
+        assert!(fake.calls.borrow().is_empty());
     }
 
     #[test]

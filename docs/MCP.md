@@ -45,6 +45,8 @@ every tool also accepts a `cwd` argument to target another project.
 | `allow_package` | `package` as `name@exact-version` (required), `reason` (required), `cwd` | Record a reviewed exception |
 | `list_allowed` | `cwd` | List reviewed exceptions |
 | `adapt_package` | `package` (required), `cwd` | Generate a port + adapter from the project's usage of a package (`fnpm adapt`); never overwrites |
+| `workspace_graph` | `filter`, `affected`, `base`, `head`, `cwd` | Monorepo packages, internal dependencies and build order (`fnpm graph`) |
+| `run_script` | `script` (required), `filter`, `affected`, `base`, `head`, `dry_run`, `cache`, `concurrency` (1-256), `parallel`, `keep_going`, `cwd` | Run a package.json script over the workspace packages, dependencies first (`fnpm run -r`) |
 | `package_age` | `package` (required), `spec` (default `latest`), `cwd` | Publish age of a version vs `minimum_release_age` |
 
 `max_risk` is one of `safe`, `low` (default), `medium`, `high`, `critical`.
@@ -60,6 +62,17 @@ mirrors the package API one-to-one; `next_steps` tells the agent to review it
 and reshape it toward the project's domain, which is the agent's job, not an
 extra model's. If any target file exists, nothing is written and the result is
 `isError: true` with `ok: false` and the conflict in `error`.
+
+`workspace_graph` and `run_script` return the [monorepo reports](MONOREPO.md#json---json).
+Without `filter` or `affected`, `run_script` covers every package that defines
+the script. `filter` takes pnpm selectors (`web...`, `...@acme/ui`, `./apps/*`,
+`!docs`, `[origin/main]`), each passed as one `--filter=` argument; `base` and
+`head` must be git refs (never option-like). A failed task makes the result
+`isError: true`, and the task's `output_tail` holds the last lines it printed.
+`run_script` runs the project's own scripts with full access (its
+`destructiveHint` is true): agents should run what the user asked for, try
+`dry_run` first, and never start a script that does not end (dev servers,
+watchers). It installs nothing.
 
 `package_age` returns `{ package, spec, outcome, version, age_minutes,
 required_minutes, reason }` with `outcome` = `ok`, `too_new` or `unknown`.

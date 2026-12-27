@@ -80,7 +80,13 @@ pub struct TaskOutcome {
     pub cache: Option<CacheStatus>,
     /// For a hit: the local or the remote cache.
     pub cache_source: Option<CacheSource>,
+    /// In JSON mode, the last lines a failed task printed (stdout and
+    /// stderr, in order), so a report alone says why it failed.
+    pub output_tail: Vec<String>,
 }
+
+/// Lines of a failed task's output kept in the JSON report.
+pub const OUTPUT_TAIL_LINES: usize = 50;
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -175,8 +181,9 @@ pub fn execute(
     let concurrency = opts.concurrency.max(1);
     // One task at a time keeps the terminal: the child inherits it, so
     // colours, progress bars and prompts behave as when run by hand. The
-    // cache needs the output, so it always pipes.
-    let inherit = concurrency == 1 && !opts.cache;
+    // cache needs the output, and so does a JSON report (for the failed
+    // tasks' output_tail), so they always pipe.
+    let inherit = concurrency == 1 && !opts.cache && !output::is_json();
     let force_color = !output::is_json()
         && std::io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none()
@@ -277,6 +284,7 @@ fn skipped(reason: &str) -> TaskOutcome {
         error: Some(reason.to_string()),
         cache: None,
         cache_source: None,
+        output_tail: Vec::new(),
     }
 }
 
@@ -341,6 +349,7 @@ fn replay(
         error: None,
         cache: Some(CacheStatus::Hit),
         cache_source: Some(source),
+        output_tail: Vec::new(),
     })
 }
 
@@ -425,6 +434,9 @@ fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
         (snap, SystemTime::now())
     });
     let log: Arc<Mutex<Vec<LogLine>>> = Arc::new(Mutex::new(Vec::new()));
+    // The cache keeps the whole log; a JSON report only the failure's tail.
+    let record = capture || output::is_json();
+    let keep = (!capture).then_some(OUTPUT_TAIL_LINES);
     let start = Instant::now();
     crate::say!(
         "{} {} {}",
@@ -456,6 +468,7 @@ fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
                 error: Some(format!("cannot start {binary}: {e}")),
                 cache: None,
                 cache_source: None,
+                output_tail: Vec::new(),
             };
             return (outcome, Vec::new(), None);
         }
@@ -474,8 +487,8 @@ fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
     .flatten()
     .map(|(stream, is_err)| {
         let prefix = prefix.to_string();
-        let sink = capture.then(|| Arc::clone(&log));
-        thread::spawn(move || relay(stream, &prefix, is_err, sink))
+        let sink = record.then(|| Arc::clone(&log));
+        thread::spawn(move || relay(stream, &prefix, is_err, sink, keep))
     })
     .collect();
     let status = child.wait();
@@ -492,6 +505,7 @@ fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
             error: None,
             cache: None,
             cache_source: None,
+            output_tail: Vec::new(),
         },
         Ok(status) => TaskOutcome {
             status: TaskStatus::Failed,
@@ -503,6 +517,7 @@ fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
             }),
             cache: None,
             cache_source: None,
+            output_tail: Vec::new(),
         },
         Err(e) => TaskOutcome {
             status: TaskStatus::Failed,
@@ -511,9 +526,18 @@ fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
             error: Some(e.to_string()),
             cache: None,
             cache_source: None,
+            output_tail: Vec::new(),
         },
     };
-    let lines = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut outcome = outcome;
+    let mut lines = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
+    if outcome.status == TaskStatus::Failed && output::is_json() {
+        let from = lines.len().saturating_sub(OUTPUT_TAIL_LINES);
+        outcome.output_tail = lines[from..].iter().map(|(_, l)| l.clone()).collect();
+    }
+    if !capture {
+        lines.clear();
+    }
     (outcome, lines, before)
 }
 
@@ -533,12 +557,14 @@ fn print_line(prefix: &str, is_err: bool, text: &str) {
     }
 }
 
-/// Copy a child's stream line by line; with a `sink`, also record it.
+/// Copy a child's stream line by line; with a `sink`, also record it
+/// (only about the last `keep` lines, when given).
 fn relay(
     stream: Box<dyn Read + Send>,
     prefix: &str,
     is_err: bool,
     sink: Option<Arc<Mutex<Vec<LogLine>>>>,
+    keep: Option<usize>,
 ) {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
@@ -553,6 +579,10 @@ fn relay(
                 if let Some(sink) = &sink {
                     if let Ok(mut log) = sink.lock() {
                         log.push((is_err, text.to_string()));
+                        if let Some(keep) = keep.filter(|&k| log.len() > 2 * k) {
+                            let excess = log.len() - keep;
+                            log.drain(..excess);
+                        }
                     }
                 }
             }
