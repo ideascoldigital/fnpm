@@ -228,7 +228,7 @@ fn workspace_flags_outside_a_monorepo_are_an_error() {
         .assert()
         .failure()
         .stderr(predicates::str::contains(
-            "need --recursive, --filter or --affected",
+            "need --recursive, --filter, --affected or --with-deps",
         ));
 }
 
@@ -819,4 +819,199 @@ fn an_unreachable_remote_cache_does_not_fail_the_run() {
         1,
         "warned once"
     );
+}
+
+/// `web test` reads ui's build output, so it only passes once ui was built.
+fn add_web_test(root: &Path) {
+    write_json(
+        &root.join("apps/web/package.json"),
+        json!({
+            "name": "web",
+            "scripts": {
+                "build": "node -e \"\"",
+                "test": "node -e \"require('fs').readFileSync('../../packages/ui/dist.txt')\""
+            },
+            "dependencies": {"@acme/ui": "*"}
+        }),
+    );
+}
+
+fn labels(report: &Value) -> Vec<(String, Vec<String>)> {
+    report["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            let label = format!(
+                "{}:{}",
+                t["package"].as_str().unwrap(),
+                t["script"].as_str().unwrap()
+            );
+            let deps = t["depends_on"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d.as_str().unwrap().to_string())
+                .collect();
+            (label, deps)
+        })
+        .collect()
+}
+
+#[test]
+fn with_deps_builds_what_the_task_depends_on_first() {
+    if !npm_available() {
+        eprintln!("npm not found, skipping");
+        return;
+    }
+    let dir = monorepo(SLOW_UI_BUILD);
+    add_web_test(dir.path());
+
+    // Alone, web's test fails: nothing built ui.
+    let output = fnpm(dir.path())
+        .args(["run", "test", "--filter", "web", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+
+    let output = fnpm(dir.path())
+        .args([
+            "run",
+            "test",
+            "--filter",
+            "web",
+            "--with-deps",
+            "build",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(
+        labels(&report),
+        vec![
+            ("@acme/ui:build".to_string(), vec![]),
+            ("web:test".to_string(), vec!["@acme/ui:build".to_string()]),
+        ]
+    );
+    assert_eq!(report["task_dependencies"], json!(["--with-deps"]));
+    assert_eq!(report["summary"]["success"], 2);
+}
+
+#[test]
+fn with_deps_alone_runs_in_the_current_package() {
+    let dir = monorepo(SLOW_UI_BUILD);
+    add_web_test(dir.path());
+    let output = fnpm(&dir.path().join("apps/web"))
+        .args(["run", "test", "--with-deps", "build", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    let tasks: Vec<String> = labels(&report).into_iter().map(|(l, _)| l).collect();
+    assert_eq!(tasks, vec!["@acme/ui:build", "web:test"]);
+    assert!(report["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["status"] == "planned"));
+    assert!(!dir.path().join("packages/ui/dist.txt").exists());
+}
+
+#[test]
+fn turbo_and_nx_depends_on_are_read_and_only_ignores_them() {
+    if !npm_available() {
+        eprintln!("npm not found, skipping");
+        return;
+    }
+    for (file, config) in [
+        (
+            "turbo.json",
+            "{\n  // comments are fine\n  \"tasks\": { \"test\": { \"dependsOn\": [\"^build\"] }, },\n}",
+        ),
+        (
+            "nx.json",
+            r#"{"targetDefaults": {"test": {"dependsOn": [{"target": "build", "dependencies": true}]}}}"#,
+        ),
+    ] {
+        let dir = monorepo(SLOW_UI_BUILD);
+        add_web_test(dir.path());
+        fs::write(dir.path().join(file), config).unwrap();
+
+        let plan = fnpm(dir.path())
+            .args(["run", "test", "--filter", "web", "--only", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        let plan = stdout_json(&plan);
+        assert_eq!(planned(&plan), vec!["web"], "{file}: --only");
+        assert!(plan.get("task_dependencies").is_none(), "{file}");
+
+        let output = fnpm(dir.path())
+            .args(["run", "test", "--filter", "web", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{file}: {output:?}");
+        let report = stdout_json(&output);
+        assert_eq!(report["task_dependencies"], json!([file]), "{file}");
+        assert_eq!(
+            labels(&report)[0].0,
+            "@acme/ui:build",
+            "{file}: ui built first"
+        );
+        // Read, never written.
+        assert_eq!(fs::read_to_string(dir.path().join(file)).unwrap(), config);
+    }
+}
+
+#[test]
+fn with_deps_tasks_are_cached_per_script() {
+    if !npm_available() {
+        eprintln!("npm not found, skipping");
+        return;
+    }
+    let Some(dir) = git_monorepo() else { return };
+    add_web_test(dir.path());
+    let cache = TempDir::new().unwrap();
+    let run = || {
+        let output = fnpm(dir.path())
+            .args([
+                "run",
+                "test",
+                "--filter",
+                "web",
+                "--with-deps",
+                "build",
+                "--cache",
+                "--json",
+            ])
+            .env("FNPM_CACHE_DIR", cache.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        stdout_json(&output)
+    };
+    assert_eq!(cache_statuses(&run()), vec!["@acme/ui:miss", "web:miss"]);
+    fs::remove_file(dir.path().join("packages/ui/dist.txt")).unwrap();
+    let second = run();
+    assert_eq!(cache_statuses(&second), vec!["@acme/ui:hit", "web:hit"]);
+    // The build's output came back from the cache.
+    assert!(dir.path().join("packages/ui/dist.txt").exists());
+    let keys: Vec<&str> = second["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["cache_key"].as_str().unwrap())
+        .collect();
+    assert_ne!(keys[0], keys[1]);
+}
+
+#[test]
+fn with_deps_and_parallel_conflict() {
+    let dir = monorepo(SLOW_UI_BUILD);
+    fnpm(dir.path())
+        .args(["run", "test", "-r", "--with-deps", "build", "--parallel"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("cannot be used with"));
 }

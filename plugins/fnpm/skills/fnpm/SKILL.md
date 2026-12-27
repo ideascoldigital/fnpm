@@ -27,7 +27,7 @@ manager directly to install, add or update packages: no `npm install`,
    | `allow_package` | record a reviewed exception (only with the user's OK, see below) |
    | `adapt_package` | generate a port + adapter for a dependency (see the `fnpm-adapt` skill) |
    | `workspace_graph` | monorepo packages, dependencies, build order (`affected` for what changed) |
-   | `run_script` | run a package.json script over the workspace, dependencies first (`dry_run` first; `cache`) |
+   | `run_script` | run a package.json script over the workspace, dependencies first (`dry_run` first; `cache`; `with_deps: ["build"]` to build dependencies first) |
 
 2. **CLI** otherwise. Always add `--json --yes`: one JSON document on stdout,
    progress on stderr, never a prompt.

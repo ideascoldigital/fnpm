@@ -15,6 +15,7 @@ fnpm run lint -r --parallel      # no ordering, everything at once
 fnpm run build -r --dry-run      # print the plan, run nothing
 fnpm run test --affected         # only what changed since main, and what depends on it
 fnpm run build -r --cache        # restore unchanged packages from the local cache
+fnpm run test --filter web --with-deps build   # build web's dependencies, then test web
 ```
 
 None of these need `fnpm setup`.
@@ -85,6 +86,54 @@ tasks. The command exits `1` when any task failed and prints a summary.
 Packages that do not define the script are listed as skipped; when no selected
 package defines it, the command fails. `fnpm run -r` without a script lists the
 scripts of every selected package.
+
+## Task dependencies: `--with-deps`, `turbo.json`, `nx.json`
+
+The order above only relates one script to itself. Often a task needs
+*another* script to have run in its dependencies: `web`'s tests import `ui`
+from its `dist/`, so `ui` must be **built** (not tested) first.
+
+```bash
+fnpm run test --filter web --with-deps build
+#   utils:build → @acme/ui:build (in dependency order), then web:test
+fnpm run test --affected --with-deps build --cache   # CI: unchanged builds come from the cache
+cd apps/web && fnpm run test --with-deps build       # alone: the package in the current directory
+```
+
+`--with-deps <script>` (repeatable or comma-separated) runs that script in
+every workspace package each task depends on, selected or not, and orders
+those tasks among themselves the same way. It is Turborepo's
+`"dependsOn": ["^build"]` and Nx's `{ "dependencies": true }`, without a
+config file. It cannot be combined with `--parallel`.
+
+**Existing `turbo.json` / `nx.json`.** When the repository already has them,
+fnpm follows their `dependsOn`, so moving from (or alongside) Turborepo or Nx
+needs no rewrite. The files are read, never written, and nothing else in
+them is used (`outputs`, `inputs`, `env`, `cache` and executors are ignored:
+scripts stay in `package.json` and the cache works as described below).
+
+| Source | Read |
+|--------|------|
+| `turbo.json` (root) | `tasks` (or v1 `pipeline`): `"build"` and `"web#build"` entries |
+| `turbo.json` in a package | its `tasks`, for that package (replace the root entry) |
+| `nx.json` | `targetDefaults` (keys may be globs, `"test*"`) |
+| `project.json` / `package.json` `nx.targets` in a package | each target's `dependsOn`, for that package |
+
+| `dependsOn` entry | Meaning |
+|-------------------|---------|
+| `"^build"`, Nx `{ "target": "build", "dependencies": true }` | `build` in every package this one depends on |
+| `"build"`, Nx `{ "target": "build" }` | `build` in the same package first |
+| `"ui#build"`, Nx `{ "target": "build", "projects": ["ui"] }` | `build` in that package |
+
+Comments and trailing commas are accepted. A file fnpm cannot parse is a
+warning, never a failure. Root tasks (`//#check`) and Turborepo 1 `$ENV`
+entries are ignored. `--only` (Turborepo's flag) ignores these files for one
+run; `--parallel` ignores them too, with a warning.
+
+When a plan runs more than one script, tasks are shown as `package:script`
+(`@acme/ui:build`). Two tasks of the same package never run at the same time,
+so they cannot step on each other's files and the cache can tell which one
+wrote what. Each task has its own cache entry.
 
 ## Affected packages: `--affected` and `[ref]`
 
@@ -278,8 +327,8 @@ the task runs and uploads a fresh one).
 `fnpm mcp` exposes the same commands to agents ([MCP.md](MCP.md)):
 `workspace_graph` is `fnpm graph`, `run_script` is `fnpm run <script> -r`
 (or `--filter` / `--affected` when given), both with `filter`, `affected`,
-`base` and `head`; `run_script` adds `dry_run`, `cache`, `concurrency`,
-`parallel` and `keep_going`. They return the reports below as
+`base` and `head`; `run_script` adds `dry_run`, `cache`, `with_deps`, `only`,
+`concurrency`, `parallel` and `keep_going`. They return the reports below as
 `structuredContent`; a failed task makes the call `isError: true`.
 
 ## JSON (`--json`)
@@ -325,10 +374,10 @@ the task runs and uploads a fresh one).
   "concurrency": 8,
   "dry_run": false,
   "tasks": [
-    { "package": "@acme/ui", "path": "packages/ui", "command": "tsc", "depends_on": [],
+    { "package": "@acme/ui", "script": "build", "path": "packages/ui", "command": "tsc", "depends_on": [],
       "status": "failed", "exit_code": 2, "duration_ms": 1830, "error": "exited with code 2",
       "output_tail": ["src/button.tsx(4,7): error TS2322: Type 'string' is not assignable to type 'number'."] },
-    { "package": "web", "path": "apps/web", "command": "vite build", "depends_on": ["@acme/ui"],
+    { "package": "web", "script": "build", "path": "apps/web", "command": "vite build", "depends_on": ["@acme/ui"],
       "status": "skipped", "duration_ms": 0, "error": "a task it depends on did not succeed" }
   ],
   "missing_script": ["docs"],
@@ -337,6 +386,11 @@ the task runs and uploads a fresh one).
   "warnings": []
 }
 ```
+
+Each task has its `script`; `depends_on` names packages, or `package:script`
+when the plan runs more than one script, and then the report adds
+`"task_dependencies": ["turbo.json"]` (or `nx.json`, `--with-deps`): where
+the rules came from.
 
 `status` is `success`, `failed`, `skipped`, or `planned` with `--dry-run`.
 A failed task carries `output_tail`: the last 50 lines it printed (stdout and
@@ -385,6 +439,8 @@ These keep monorepo support upgradable; new features follow them too:
   `package.json`, versioned and tolerant of unknown keys.
 - **Scripts stay the source of truth.** fnpm runs `<pm> run <script>`; there
   are no executors or plugins, so the repository never depends on fnpm.
+  Other tools' files (`turbo.json`, `nx.json`) are read for what they say
+  about order, never required and never written.
 - **Same answer as the package manager.** Selectors follow pnpm's syntax and
   the order follows the dependency graph the package manager links.
 
@@ -394,7 +450,8 @@ These keep monorepo support upgradable; new features follow them too:
 2. ~~`--affected --base <ref>` and `[ref]` selectors~~
 3. ~~Local task cache (`--cache`)~~
 4. ~~Remote cache over HTTP (Turborepo API, signed artifacts)~~
-5. Supply-chain audit per workspace package (`fnpm scan` across the monorepo)
+5. ~~Task dependencies across scripts (`--with-deps`, `turbo.json` / `nx.json` `dependsOn`)~~
+6. Supply-chain audit per workspace package (`fnpm scan` across the monorepo)
 
 ## Known limits
 
@@ -407,6 +464,9 @@ These keep monorepo support upgradable; new features follow them too:
 - Deno members are read from `deno.json` only (not `deno.jsonc`), and edges come
   from `package.json` dependencies only (not deno `imports`).
 - Members outside the root (`../shared`) are ignored.
+- From `turbo.json` / `nx.json` only `dependsOn` is used; root tasks
+  (`//#task`), Nx `params`, `nx.json` `namedInputs` and project names that
+  match no workspace package are ignored.
 - `--affected` works at package granularity: any changed file in a package
   (a README too) affects it.
 - A dependency that only one package imports but that is installed by

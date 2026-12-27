@@ -33,7 +33,7 @@ A blocked result is not an error: never work around it by installing with anothe
 After install, use scan_installed to audit what the lockfile brought in. package_age tells how old a version is (minimum_release_age refuses fresh releases). \
 To isolate a dependency behind the project's own interface, adapt_package generates a port + adapter from how the code uses it; then read the generated files and reshape them toward the project's domain as its next_steps say. \
 In a monorepo, workspace_graph lists the workspace packages, their dependencies and the build order (affected: only what changed since a git ref, plus its dependents); \
-run_script runs one of the project's own package.json scripts over them, dependencies first (dry_run to see the plan; cache to restore tasks whose inputs did not change). \
+run_script runs one of the project's own package.json scripts over them, dependencies first (dry_run to see the plan; cache to restore tasks whose inputs did not change; with_deps: [\"build\"] to build what each package depends on first, and turbo.json / nx.json dependsOn is followed unless only). \
 It never installs anything and is not for scripts that never end (dev servers, watchers).";
 
 // ---------------------------------------------------------------------------
@@ -304,11 +304,13 @@ impl<R: Runner> Server<R> {
                         })?;
                     a.push(format!("--concurrency={n}"));
                 }
+                push_with_deps(&mut a, args)?;
                 for (key, flag) in [
                     ("parallel", "--parallel"),
                     ("keep_going", "--no-bail"),
                     ("dry_run", "--dry-run"),
                     ("cache", "--cache"),
+                    ("only", "--only"),
                 ] {
                     if opt_bool(args, key)? {
                         a.push(flag.to_string());
@@ -570,6 +572,24 @@ fn push_selection(out: &mut Vec<String>, args: &Map<String, Value>) -> Result<bo
     Ok(narrowed)
 }
 
+/// `with_deps`: one `--with-deps=<script>` per name.
+fn push_with_deps(out: &mut Vec<String>, args: &Map<String, Value>) -> Result<(), RpcError> {
+    let bad = || invalid_params("with_deps must be a list of script names");
+    match args.get("with_deps") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Array(items)) => {
+            for item in items {
+                // A comma would split into two names (the flag takes lists).
+                let name = item.as_str().filter(|n| !n.contains(',')).ok_or_else(bad)?;
+                validate_script_name(name)?;
+                out.push(format!("--with-deps={name}"));
+            }
+            Ok(())
+        }
+        Some(_) => Err(bad()),
+    }
+}
+
 fn validate_git_ref(reference: &str) -> Result<(), RpcError> {
     if reference.is_empty()
         || reference.starts_with('-')
@@ -736,6 +756,8 @@ fn run_script_properties() -> Map<String, Value> {
     props.insert("cache".into(), json!({ "type": "boolean", "description": "Restore tasks whose inputs did not change (outputs and log) from the local cache, or the remote one when FNPM_REMOTE_CACHE_URL is set, and cache successful ones." }));
     props.insert("concurrency".into(), json!({ "type": "integer", "minimum": 1, "maximum": 256, "description": "Tasks at the same time. Default: number of CPUs." }));
     props.insert("parallel".into(), json!({ "type": "boolean", "description": "Ignore the dependency order and start every task at once." }));
+    props.insert("with_deps".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "Scripts to run first in the packages each task depends on, e.g. [\"build\"] so tests run against built dependencies (like dependsOn: [\"^build\"]). Not with parallel." }));
+    props.insert("only".into(), json!({ "type": "boolean", "description": "Ignore the task dependencies (dependsOn) of the repository's turbo.json / nx.json, which are otherwise followed." }));
     props.insert("keep_going".into(), json!({ "type": "boolean", "description": "Keep running independent tasks after a failure." }));
     props
 }
@@ -1207,6 +1229,8 @@ mod tests {
                 "cache": true,
                 "dry_run": true,
                 "keep_going": true,
+                "with_deps": ["build", "codegen"],
+                "only": false,
                 "parallel": true,
                 "concurrency": 4
             }),
@@ -1218,6 +1242,8 @@ mod tests {
                 "run",
                 "--affected",
                 "--concurrency=4",
+                "--with-deps=build",
+                "--with-deps=codegen",
                 "--parallel",
                 "--no-bail",
                 "--dry-run",
@@ -1270,6 +1296,18 @@ mod tests {
                 json!({ "script": "build", "concurrency": "4" }),
             ),
             ("run_script", json!({ "script": "build", "cache": "yes" })),
+            (
+                "run_script",
+                json!({ "script": "test", "with_deps": "build" }),
+            ),
+            (
+                "run_script",
+                json!({ "script": "test", "with_deps": ["a,b"] }),
+            ),
+            (
+                "run_script",
+                json!({ "script": "test", "with_deps": ["--all"] }),
+            ),
             ("workspace_graph", json!({ "filter": "web" })),
             ("workspace_graph", json!({ "filter": [""] })),
             ("workspace_graph", json!({ "filter": [1] })),

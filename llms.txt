@@ -142,6 +142,7 @@ fnpm run <script> -r                 # monorepo: every package, dependencies fir
 fnpm run <script> --filter web...    # monorepo: pnpm selector syntax
 fnpm run <script> --affected         # monorepo: changed since main + dependents
 fnpm run <script> -r --cache         # monorepo: restore unchanged tasks from the local cache
+fnpm run test -F web --with-deps build  # monorepo: build web's dependencies, then test web (turbo.json/nx.json dependsOn also followed; --only ignores them)
 FNPM_REMOTE_CACHE_URL=… FNPM_REMOTE_CACHE_TOKEN=… fnpm run build -r --cache   # + remote cache
 fnpm graph --json                    # monorepo: packages, edges, order
 fnpm dlx <command>   # audited; hooks also audit npx, pnpx, bunx, dx, <pm> dlx, bun x
