@@ -8,10 +8,10 @@
 //! (`pnpm run build` in the package directory), so the result is the same as
 //! running it by hand.
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use colored::Colorize;
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,11 +22,15 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::output;
 use crate::remote_cache::RemoteCache;
 use crate::task_cache::{self, LogLine};
+use crate::task_pipeline::{Dep, Pipeline};
 use crate::workspace::{topological_sort, Workspace};
 
 #[derive(Debug, Clone)]
 pub struct Task {
     pub package: String,
+    /// How the task is shown: the package, or `package:script` when the plan
+    /// runs more than one script.
+    pub label: String,
     pub path: String,
     pub dir: PathBuf,
     /// The script body, for display.
@@ -101,64 +105,129 @@ pub struct RunOptions {
 
 /// Plan `script` over `selected` packages. Packages without the script are
 /// left out (and returned as the second value).
+///
+/// Each task waits for the same script in the selected packages it depends
+/// on, plus what `pipeline` adds (`^build`: `build` in every package it
+/// depends on, selected or not; `build`: in the same package; `pkg#build`).
+/// Tasks added that way are part of the plan. With `parallel`, nothing waits
+/// and only the selected packages' tasks run.
 pub fn plan(
     ws: &Workspace,
     selected: &BTreeSet<String>,
     script: &str,
     parallel: bool,
+    pipeline: &Pipeline,
 ) -> Result<(Vec<Task>, Vec<String>)> {
+    type Key = (String, String);
+    let has = |package: &str, s: &str| ws.get(package).is_some_and(|p| p.scripts.contains_key(s));
     let mut missing = Vec::new();
-    let mut with_script = Vec::new();
+    let mut queue: VecDeque<Key> = VecDeque::new();
     for name in selected {
-        let Some(pkg) = ws.get(name) else { continue };
-        if pkg.scripts.contains_key(script) {
-            with_script.push(pkg);
-        } else {
+        if has(name, script) {
+            queue.push_back((name.clone(), script.to_string()));
+        } else if ws.get(name).is_some() {
             missing.push(name.clone());
         }
     }
 
-    // Each task depends on the tasks of its transitive dependencies; going
-    // through the whole graph keeps the order right when a package in the
-    // middle has no such script.
-    let names: BTreeSet<&str> = with_script.iter().map(|p| p.name.as_str()).collect();
-    let mut nodes = Vec::new();
-    for pkg in &with_script {
-        let closure = ws.dependency_closure(&pkg.name);
-        if !parallel && closure.contains(&pkg.name) {
-            bail!(
-                "{} depends on itself through the workspace graph; run with --parallel to ignore the order",
-                pkg.name
-            );
+    let mut edges: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
+    while let Some(node) = queue.pop_front() {
+        if edges.contains_key(&node) {
+            continue;
         }
-        let deps: Vec<String> = if parallel {
-            Vec::new()
-        } else {
-            closure
-                .into_iter()
-                .filter(|d| names.contains(d.as_str()))
-                .collect()
-        };
-        nodes.push((pkg.name.clone(), deps));
+        let (package, task_script) = &node;
+        let mut deps: BTreeSet<Key> = BTreeSet::new();
+        if !parallel {
+            // Through the whole graph, so the order stays right when a
+            // package in the middle has no such script.
+            let closure = ws.dependency_closure(package);
+            if closure.contains(package) {
+                bail!(
+                    "{package} depends on itself through the workspace graph; run with --parallel to ignore the order"
+                );
+            }
+            if task_script == script && selected.contains(package) {
+                for d in &closure {
+                    if selected.contains(d) && has(d, script) {
+                        deps.insert((d.clone(), script.to_string()));
+                    }
+                }
+            }
+            for dep in pipeline.deps(package, task_script) {
+                match dep {
+                    Dep::Upstream(s) => {
+                        for d in &closure {
+                            if has(d, &s) {
+                                deps.insert((d.clone(), s.clone()));
+                            }
+                        }
+                    }
+                    Dep::Same(s) => {
+                        if &s != task_script && has(package, &s) {
+                            deps.insert((package.clone(), s));
+                        }
+                    }
+                    Dep::Package(other, s) => {
+                        if has(&other, &s) && (&other != package || &s != task_script) {
+                            deps.insert((other, s));
+                        }
+                    }
+                }
+            }
+        }
+        for dep in &deps {
+            if !edges.contains_key(dep) {
+                queue.push_back(dep.clone());
+            }
+        }
+        edges.insert(node, deps);
     }
-    let order = topological_sort(&nodes)?;
 
+    // `pkg:script` once more than one script runs; else the package name.
+    let several = edges.keys().any(|(_, s)| s != script);
+    let label = |(package, s): &Key| {
+        if several {
+            format!("{package}:{s}")
+        } else {
+            package.clone()
+        }
+    };
+    let nodes: Vec<(String, Vec<String>)> = edges
+        .iter()
+        .map(|(key, deps)| (label(key), deps.iter().map(label).collect()))
+        .collect();
+    let order = topological_sort(&nodes).map_err(|e| {
+        if several {
+            anyhow!(
+                "{e} (task dependencies from {})",
+                pipeline.sources.join(", ")
+            )
+        } else {
+            e
+        }
+    })?;
+
+    let by_label: BTreeMap<String, &Key> = edges.keys().map(|k| (label(k), k)).collect();
     let position = |name: &str| order.iter().position(|n| n == name);
     let mut tasks = Vec::with_capacity(order.len());
     for name in &order {
-        let pkg = ws.get(name).expect("planned package exists");
-        let deps = &nodes.iter().find(|(n, _)| n == name).expect("node").1;
-        let mut depends_on: Vec<usize> = deps.iter().filter_map(|d| position(d)).collect();
+        let key = by_label[name.as_str()];
+        let pkg = ws.get(&key.0).expect("planned package exists");
+        let mut depends_on: Vec<usize> = edges[key]
+            .iter()
+            .filter_map(|d| position(&label(d)))
+            .collect();
         depends_on.sort_unstable();
         tasks.push(Task {
             package: pkg.name.clone(),
+            label: name.clone(),
             path: pkg.path.clone(),
             dir: pkg.dir.clone(),
-            command: pkg.scripts[script].clone(),
+            command: pkg.scripts[&key.1].clone(),
             depends_on,
-            script: script.to_string(),
+            script: key.1.clone(),
             cache_key: None,
-            nested: ws.nested_paths(name),
+            nested: ws.nested_paths(&pkg.name),
         });
     }
     Ok((tasks, missing))
@@ -175,7 +244,7 @@ pub fn run_args(manager: &str, script: &str) -> Vec<String> {
 pub fn execute(
     tasks: &[Task],
     binary: &str,
-    args: &[String],
+    args: &dyn Fn(&Task) -> Vec<String>,
     opts: &RunOptions,
 ) -> Vec<TaskOutcome> {
     let concurrency = opts.concurrency.max(1);
@@ -189,7 +258,10 @@ pub fn execute(
         && std::env::var_os("NO_COLOR").is_none()
         && std::env::var_os("FORCE_COLOR").is_none()
         && !inherit;
-    let width = tasks.iter().map(|t| t.package.len()).max().unwrap_or(0);
+    let width = tasks.iter().map(|t| t.label.len()).max().unwrap_or(0);
+    // Two tasks of one package never run at once: they could step on each
+    // other's files, and the cache could not tell which one wrote what.
+    let mut busy: HashSet<String> = HashSet::new();
 
     let mut state: Vec<Option<TaskOutcome>> = vec![None; tasks.len()];
     let mut started = vec![false; tasks.len()];
@@ -227,19 +299,20 @@ pub fn execute(
                             Some(TaskStatus::Success)
                         )
                     });
-                if !ready {
+                if !ready || busy.contains(&tasks[i].package) {
                     continue;
                 }
                 started[i] = true;
                 running += 1;
+                busy.insert(tasks[i].package.clone());
                 let task = tasks[i].clone();
                 let binary = binary.to_string();
-                let args = args.to_vec();
+                let args = args(&task);
                 let tx = tx.clone();
                 let prefix = if concurrency == 1 {
                     String::new()
                 } else {
-                    prefix(&task.package, width, i)
+                    prefix(&task.label, width, i)
                 };
                 let cache = opts.cache;
                 let remote = opts.remote.clone();
@@ -264,6 +337,7 @@ pub fn execute(
         }
         let Ok((i, outcome)) = rx.recv() else { break };
         running -= 1;
+        busy.remove(&tasks[i].package);
         if outcome.status == TaskStatus::Failed && opts.bail {
             stop = true;
         }
@@ -315,7 +389,7 @@ fn replay(
             if let Err(e) = task_cache::unpack(key, &artifact, remote.signing_key()) {
                 output::warn(format!(
                     "{}: remote cache entry rejected ({e}), running it",
-                    task.package
+                    task.label
                 ));
                 return None;
             }
@@ -325,14 +399,14 @@ fn replay(
     if let Err(e) = hit.restore(&task.dir) {
         output::warn(format!(
             "{}: cache entry not restored ({e}), running it",
-            task.package
+            task.label
         ));
         return None;
     }
     crate::say!(
         "{} {} {} {}",
         "▶".cyan().bold(),
-        task.package.bright_white().bold(),
+        task.label.bright_white().bold(),
         task.command.dimmed(),
         match source {
             CacheSource::Local => "(cached)".green(),
@@ -400,12 +474,12 @@ fn run_one(task: &Task, run: &RunContext) -> TaskOutcome {
                             if let Err(e) = uploaded {
                                 output::warn(format!(
                                     "{}: not uploaded to the remote cache ({e})",
-                                    task.package
+                                    task.label
                                 ));
                             }
                         }
                     }
-                    Err(e) => output::warn(format!("{}: not cached ({e})", task.package)),
+                    Err(e) => output::warn(format!("{}: not cached ({e})", task.label)),
                 }
             }
         }
@@ -441,7 +515,7 @@ fn run_task(task: &Task, run: &RunContext, capture: bool) -> Captured {
     crate::say!(
         "{} {} {}",
         "▶".cyan().bold(),
-        task.package.bright_white().bold(),
+        task.label.bright_white().bold(),
         task.command.dimmed()
     );
     let mut cmd = Command::new(binary);
@@ -680,7 +754,7 @@ mod tests {
     #[test]
     fn plans_through_packages_without_the_script() {
         let (_dir, ws) = monorepo();
-        let (tasks, missing) = plan(&ws, &all(&ws), "build", false).unwrap();
+        let (tasks, missing) = plan(&ws, &all(&ws), "build", false, &Pipeline::default()).unwrap();
         let order: Vec<&str> = tasks.iter().map(|t| t.package.as_str()).collect();
         assert_eq!(order, vec!["docs", "utils", "web"]);
         assert_eq!(missing, vec!["ui"]);
@@ -692,7 +766,7 @@ mod tests {
     #[test]
     fn parallel_drops_the_order() {
         let (_dir, ws) = monorepo();
-        let (tasks, _) = plan(&ws, &all(&ws), "build", true).unwrap();
+        let (tasks, _) = plan(&ws, &all(&ws), "build", true, &Pipeline::default()).unwrap();
         assert!(tasks.iter().all(|t| t.depends_on.is_empty()));
     }
 
@@ -700,9 +774,102 @@ mod tests {
     fn unselected_dependencies_are_not_awaited() {
         let (_dir, ws) = monorepo();
         let only_web: BTreeSet<String> = ["web".to_string()].into();
-        let (tasks, _) = plan(&ws, &only_web, "build", false).unwrap();
+        let (tasks, _) = plan(&ws, &only_web, "build", false, &Pipeline::default()).unwrap();
         assert_eq!(tasks.len(), 1);
         assert!(tasks[0].depends_on.is_empty());
+    }
+
+    fn labels(tasks: &[Task]) -> Vec<(&str, Vec<&str>)> {
+        tasks
+            .iter()
+            .map(|t| {
+                let deps = t.depends_on.iter().map(|&d| tasks[d].label.as_str());
+                (t.label.as_str(), deps.collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn with_deps_adds_the_dependencies_tasks() {
+        let (_dir, ws) = monorepo();
+        let mut pipeline = Pipeline::default();
+        pipeline.add_with_deps("test", &["build".to_string()]);
+        let only_ui: BTreeSet<String> = ["ui".to_string()].into();
+        let (tasks, missing) = plan(&ws, &only_ui, "test", false, &pipeline).unwrap();
+        assert!(missing.is_empty());
+        assert_eq!(
+            labels(&tasks),
+            vec![("utils:build", vec![]), ("ui:test", vec!["utils:build"])]
+        );
+        assert_eq!(tasks[0].script, "build");
+        assert_eq!(tasks[0].package, "utils");
+
+        // build itself waits for build below it: web's tree is built in order.
+        let only_web: BTreeSet<String> = ["web".to_string()].into();
+        let mut pipeline = Pipeline::default();
+        pipeline.add_with_deps("build", &["build".to_string()]);
+        let (tasks, _) = plan(&ws, &only_web, "build", false, &pipeline).unwrap();
+        assert_eq!(
+            labels(&tasks),
+            vec![("utils", vec![]), ("web", vec!["utils"])]
+        );
+    }
+
+    #[test]
+    fn turbo_rules_same_package_and_named_package() {
+        let (dir, _) = monorepo();
+        write(
+            dir.path(),
+            "web/package.json",
+            r#"{"name":"web","scripts":{"build":"b","deploy":"d"},"dependencies":{"ui":"*"}}"#,
+        );
+        write(
+            dir.path(),
+            "turbo.json",
+            r#"{"tasks":{"build":{"dependsOn":["^build"]},"deploy":{"dependsOn":["build","ui#test"]}}}"#,
+        );
+        let ws = Workspace::find(dir.path()).unwrap().unwrap();
+        let (pipeline, _) = Pipeline::load(&ws);
+        let only_web: BTreeSet<String> = ["web".to_string()].into();
+        let (tasks, _) = plan(&ws, &only_web, "deploy", false, &pipeline).unwrap();
+        assert_eq!(
+            labels(&tasks),
+            vec![
+                ("ui:test", vec![]),
+                ("utils:build", vec![]),
+                ("web:build", vec!["utils:build"]),
+                ("web:deploy", vec!["ui:test", "web:build"]),
+            ]
+        );
+
+        // --parallel: only the selected tasks, nothing waits.
+        let (tasks, _) = plan(&ws, &only_web, "deploy", true, &pipeline).unwrap();
+        assert_eq!(labels(&tasks), vec![("web", vec![])]);
+    }
+
+    #[test]
+    fn task_cycles_name_their_source() {
+        let (dir, _) = monorepo();
+        write(
+            dir.path(),
+            "utils/package.json",
+            r#"{"name":"utils","scripts":{"build":"b","test":"t"}}"#,
+        );
+        write(
+            dir.path(),
+            "turbo.json",
+            r#"{"tasks":{"build":{"dependsOn":["test"]},"test":{"dependsOn":["build"]}}}"#,
+        );
+        let ws = Workspace::find(dir.path()).unwrap().unwrap();
+        let (pipeline, _) = Pipeline::load(&ws);
+        let only: BTreeSet<String> = ["utils".to_string()].into();
+        let err = plan(&ws, &only, "build", false, &pipeline)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("utils:build") && err.contains("turbo.json"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -729,6 +896,7 @@ mod tests {
     fn task(name: &str, dir: &Path, deps: Vec<usize>) -> Task {
         Task {
             package: name.to_string(),
+            label: name.to_string(),
             path: name.to_string(),
             dir: dir.to_path_buf(),
             command: String::new(),
@@ -737,6 +905,11 @@ mod tests {
             cache_key: None,
             nested: Vec::new(),
         }
+    }
+
+    #[cfg(unix)]
+    fn sh_args(_: &Task) -> Vec<String> {
+        vec!["run.sh".to_string()]
     }
 
     /// `sh -c <script>` stands in for the package manager: `args[0]` is the
@@ -752,6 +925,32 @@ mod tests {
                 task(name, &pkg, deps.clone())
             })
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tasks_of_one_package_never_overlap() {
+        let dir = TempDir::new().unwrap();
+        let pkg = dir.path().join("a");
+        fs::create_dir_all(&pkg).unwrap();
+        let body =
+            |name: &str| format!("echo start {name} >> log; sleep 0.3; echo end {name} >> log\n");
+        fs::write(pkg.join("x.sh"), body("x")).unwrap();
+        fs::write(pkg.join("y.sh"), body("y")).unwrap();
+        let mut tasks = vec![task("a", &pkg, vec![]), task("a", &pkg, vec![])];
+        tasks[0].script = "x".into();
+        tasks[1].script = "y".into();
+        let opts = RunOptions {
+            concurrency: 2,
+            bail: true,
+            cache: false,
+            remote: None,
+        };
+        let out = execute(&tasks, "sh", &|t| vec![format!("{}.sh", t.script)], &opts);
+        assert!(out.iter().all(|o| o.status == TaskStatus::Success));
+        let log = fs::read_to_string(pkg.join("log")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines, vec!["start x", "end x", "start y", "end y"]);
     }
 
     #[cfg(unix)]
@@ -773,7 +972,7 @@ mod tests {
             cache: false,
             remote: None,
         };
-        let out = execute(&tasks, "sh", &["run.sh".to_string()], &opts);
+        let out = execute(&tasks, "sh", &sh_args, &opts);
         assert_eq!(out[0].status, TaskStatus::Failed);
         assert_eq!(out[0].exit_code, Some(3));
         assert_eq!(out[1].status, TaskStatus::Skipped);
@@ -788,7 +987,7 @@ mod tests {
             bail: false,
             ..opts
         };
-        let out = execute(&tasks, "sh", &["run.sh".to_string()], &opts);
+        let out = execute(&tasks, "sh", &sh_args, &opts);
         assert_eq!(out[1].status, TaskStatus::Skipped);
         assert_eq!(out[3].status, TaskStatus::Success, "--no-bail keeps going");
     }
@@ -815,7 +1014,7 @@ mod tests {
             cache: false,
             remote: None,
         };
-        let out = execute(&tasks, "sh", &["run.sh".to_string()], &opts);
+        let out = execute(&tasks, "sh", &sh_args, &opts);
         assert!(
             out.iter().all(|o| o.status == TaskStatus::Success),
             "{out:?}"
@@ -848,7 +1047,7 @@ mod tests {
             cache: true,
             remote: None,
         };
-        let args = ["run.sh".to_string()];
+        let args = sh_args;
 
         let first = execute(&tasks, "sh", &args, &opts);
         assert_eq!(first[0].status, TaskStatus::Success);

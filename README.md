@@ -249,6 +249,7 @@ fnpm run build -r --cache        # skip what did not change (local cache, no con
 | `fnpm run <script>` | Run package script |
 | `fnpm run <script> -r` / `--filter <sel>` | Run it across a monorepo, dependencies first (`--parallel`, `--concurrency`, `--dry-run`) |
 | `fnpm run <script> --affected [--base <ref>]` | Only packages changed since a git ref, and their dependents |
+| `fnpm run <script> --filter <sel> --with-deps build` | First run `build` in the packages each task depends on; an existing `turbo.json` / `nx.json` `dependsOn` is followed too (`--only` ignores it) |
 | `fnpm run <script> -r --cache` | Restore unchanged tasks (outputs + log) from the local cache, and from a remote one when `FNPM_REMOTE_CACHE_URL` is set |
 | `fnpm graph` | Show workspace packages, dependencies and build order (`--affected` too) |
 | `fnpm dlx <cmd>` | Execute command (like npx), audited first. Hooks also audit `npx`, `pnpx`, `bunx`, `dx`, `pnpm dlx`, `yarn dlx`, `bun x` |

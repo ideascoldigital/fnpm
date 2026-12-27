@@ -30,6 +30,7 @@ pub mod remote_cache;
 pub mod report;
 pub mod security;
 pub mod task_cache;
+pub mod task_pipeline;
 pub mod task_runner;
 pub mod ui;
 pub mod workspace;
@@ -163,11 +164,19 @@ fn run_command(command: Commands) -> Result<()> {
             no_bail,
             dry_run,
             cache,
+            with_deps,
+            only,
             affected,
             base,
             head,
         } => {
-            if recursive || affected || !filter.is_empty() {
+            if recursive || affected || !filter.is_empty() || !with_deps.is_empty() {
+                // `--with-deps` alone: the package in the current directory.
+                let filter = if !recursive && !affected && filter.is_empty() {
+                    vec![".".to_string()]
+                } else {
+                    filter
+                };
                 workspace_cli::run(
                     script,
                     workspace_cli::RunArgs {
@@ -177,6 +186,8 @@ fn run_command(command: Commands) -> Result<()> {
                         bail: !no_bail,
                         dry_run,
                         cache,
+                        with_deps,
+                        only,
                         changes: workspace_cli::ChangeArgs {
                             affected,
                             base,
@@ -188,11 +199,12 @@ fn run_command(command: Commands) -> Result<()> {
                 || no_bail
                 || dry_run
                 || cache
+                || only
                 || concurrency.is_some()
                 || head.is_some()
             {
                 return Err(anyhow!(
-                    "--concurrency, --parallel, --no-bail, --dry-run, --cache and --head need --recursive, --filter or --affected"
+                    "--concurrency, --parallel, --no-bail, --dry-run, --cache, --only and --head need --recursive, --filter, --affected or --with-deps"
                 ));
             } else {
                 execute_run(script)?
@@ -588,6 +600,19 @@ enum Commands {
             help = "Restore tasks whose inputs did not change from the local cache, and cache successful ones"
         )]
         cache: bool,
+        #[arg(
+            long = "with-deps",
+            value_name = "SCRIPT",
+            value_delimiter = ',',
+            conflicts_with = "parallel",
+            help = "First run these scripts in the packages each task depends on (like dependsOn: [\"^build\"]); repeatable or comma-separated"
+        )]
+        with_deps: Vec<String>,
+        #[arg(
+            long,
+            help = "Ignore the task dependencies (dependsOn) in turbo.json / nx.json; --with-deps still applies"
+        )]
+        only: bool,
         #[arg(
             long,
             help = "Only packages changed since --base, and the packages that depend on them"

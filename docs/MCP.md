@@ -46,7 +46,7 @@ every tool also accepts a `cwd` argument to target another project.
 | `list_allowed` | `cwd` | List reviewed exceptions |
 | `adapt_package` | `package` (required), `cwd` | Generate a port + adapter from the project's usage of a package (`fnpm adapt`); never overwrites |
 | `workspace_graph` | `filter`, `affected`, `base`, `head`, `cwd` | Monorepo packages, internal dependencies and build order (`fnpm graph`) |
-| `run_script` | `script` (required), `filter`, `affected`, `base`, `head`, `dry_run`, `cache`, `concurrency` (1-256), `parallel`, `keep_going`, `cwd` | Run a package.json script over the workspace packages, dependencies first (`fnpm run -r`) |
+| `run_script` | `script` (required), `filter`, `affected`, `base`, `head`, `dry_run`, `cache`, `with_deps` (scripts), `only`, `concurrency` (1-256), `parallel`, `keep_going`, `cwd` | Run a package.json script over the workspace packages, dependencies first (`fnpm run -r`) |
 | `package_age` | `package` (required), `spec` (default `latest`), `cwd` | Publish age of a version vs `minimum_release_age` |
 
 `max_risk` is one of `safe`, `low` (default), `medium`, `high`, `critical`.
@@ -69,6 +69,9 @@ the script. `filter` takes pnpm selectors (`web...`, `...@acme/ui`, `./apps/*`,
 `!docs`, `[origin/main]`), each passed as one `--filter=` argument; `base` and
 `head` must be git refs (never option-like). A failed task makes the result
 `isError: true`, and the task's `output_tail` holds the last lines it printed.
+`with_deps: ["build"]` first builds the packages each task depends on;
+the repository's `turbo.json` / `nx.json` `dependsOn` is followed unless
+`only: true` ([task dependencies](MONOREPO.md#task-dependencies---with-deps-turbojson-nxjson)).
 `run_script` runs the project's own scripts with full access (its
 `destructiveHint` is true): agents should run what the user asked for, try
 `dry_run` first, and never start a script that does not end (dev servers,

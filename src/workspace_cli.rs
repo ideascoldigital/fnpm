@@ -13,6 +13,7 @@ use crate::output;
 use crate::package_managers::binary_for;
 use crate::report::SCHEMA;
 use crate::say;
+use crate::task_pipeline::Pipeline;
 use crate::task_runner::{self, RunOptions, TaskStatus};
 use crate::workspace::{Workspace, WorkspacePackage, WorkspaceSource};
 
@@ -31,6 +32,10 @@ pub struct RunArgs {
     pub dry_run: bool,
     /// `--cache`: restore unchanged tasks, store successful ones.
     pub cache: bool,
+    /// `--with-deps`: scripts to run first in the packages each one depends on.
+    pub with_deps: Vec<String>,
+    /// `--only`: ignore the `dependsOn` of turbo.json / nx.json.
+    pub only: bool,
     pub changes: ChangeArgs,
 }
 
@@ -164,6 +169,7 @@ fn print_json<T: Serialize>(value: &T) {
 #[derive(Serialize)]
 struct TaskReport {
     package: String,
+    script: String,
     path: String,
     command: String,
     depends_on: Vec<String>,
@@ -211,6 +217,10 @@ struct RunReport {
     tasks: Vec<TaskReport>,
     /// Selected packages that do not define the script.
     missing_script: Vec<String>,
+    /// Where the rules for tasks of other scripts came from (`turbo.json`,
+    /// `nx.json`, `--with-deps`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    task_dependencies: Vec<String>,
     summary: RunSummary,
     duration_ms: u64,
     /// The git changes `--affected` / `[ref]` selectors used.
@@ -246,7 +256,25 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
                 .unwrap_or(4)
         })
         .max(1);
-    let (mut tasks, missing) = task_runner::plan(&ws, &selected, &script, args.parallel)?;
+    let mut pipeline = if args.only {
+        Pipeline::default()
+    } else {
+        let (pipeline, warnings) = Pipeline::load(&ws);
+        for warning in warnings {
+            output::warn(warning);
+        }
+        pipeline
+    };
+    if args.parallel && !pipeline.is_empty() {
+        output::warn(format!(
+            "--parallel ignores the task dependencies from {}",
+            pipeline.sources.join(", ")
+        ));
+    }
+    pipeline.add_with_deps(&script, &args.with_deps);
+    let (mut tasks, missing) =
+        task_runner::plan(&ws, &selected, &script, args.parallel, &pipeline)?;
+    let several = tasks.iter().any(|t| t.script != script);
     let cache = args.cache && !tasks.is_empty() && assign_cache_keys(&ws, &mut tasks, &manager);
     // With a change-based selection, nothing to run is a normal outcome.
     let by_changes = !ws.recorded_changes().is_empty();
@@ -288,11 +316,20 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
             (None, true) => format!(", cache {}", crate::task_cache::cache_dir().display()),
             (None, false) => String::new(),
         };
+        let scope = if several {
+            format!(
+                "{} task(s), with the tasks it depends on ({})",
+                tasks.len(),
+                pipeline.sources.join(", ")
+            )
+        } else {
+            format!("{} package(s)", tasks.len())
+        };
         say!(
-            "{} {} in {} package(s) with {} (concurrency {}{})",
+            "{} {} in {} with {} (concurrency {}{})",
             "fnpm:".cyan().bold(),
             script.bright_white().bold(),
-            tasks.len(),
+            scope,
             manager.bright_white(),
             concurrency,
             cache_note
@@ -326,7 +363,7 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
             let waits: Vec<&str> = task
                 .depends_on
                 .iter()
-                .map(|&d| tasks[d].package.as_str())
+                .map(|&d| tasks[d].label.as_str())
                 .collect();
             let after = if waits.is_empty() {
                 String::new()
@@ -341,7 +378,7 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
             say!(
                 "  {} {} {}{}{}",
                 "•".cyan(),
-                task.package.bright_white(),
+                task.label.bright_white(),
                 task.command.dimmed(),
                 after.dimmed(),
                 note.green()
@@ -379,7 +416,7 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
         let outcomes = task_runner::execute(
             &tasks,
             &binary,
-            &task_runner::run_args(&manager, &script),
+            &|t: &task_runner::Task| task_runner::run_args(&manager, &t.script),
             &opts,
         );
         if cache {
@@ -413,7 +450,7 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
         .iter()
         .zip(&outcomes)
         .filter(|(_, o)| o.status == TaskStatus::Failed)
-        .map(|(t, _)| t.package.as_str())
+        .map(|(t, _)| t.label.as_str())
         .collect();
     let ok = failed.is_empty() && summary.skipped == 0;
 
@@ -436,12 +473,13 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
                 .zip(&outcomes)
                 .map(|(t, o)| TaskReport {
                     package: t.package.clone(),
+                    script: t.script.clone(),
                     path: t.path.clone(),
                     command: t.command.clone(),
                     depends_on: t
                         .depends_on
                         .iter()
-                        .map(|&d| tasks[d].package.clone())
+                        .map(|&d| tasks[d].label.clone())
                         .collect(),
                     status: o.status,
                     exit_code: o.exit_code,
@@ -454,6 +492,7 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
                 })
                 .collect(),
             missing_script: missing,
+            task_dependencies: pipeline.sources.clone(),
             summary,
             duration_ms: elapsed.as_millis() as u64,
             changes: ws.recorded_changes(),
@@ -464,8 +503,9 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
 
     if !failed.is_empty() {
         return Err(anyhow!(
-            "{script} failed in {} package(s): {}",
+            "{script} failed in {} {}: {}",
             failed.len(),
+            if several { "task(s)" } else { "package(s)" },
             failed.join(", ")
         ));
     }
@@ -497,7 +537,7 @@ fn print_summary(
         say!(
             "  {} {} {}",
             mark,
-            task.package.bright_white(),
+            task.label.bright_white(),
             detail.dimmed()
         );
     }

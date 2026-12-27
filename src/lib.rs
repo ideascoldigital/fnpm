@@ -18,6 +18,7 @@ pub mod remote_cache;
 pub mod report;
 pub mod security;
 pub mod task_cache;
+pub mod task_pipeline;
 pub mod task_runner;
 pub mod ui;
 pub mod workspace;
