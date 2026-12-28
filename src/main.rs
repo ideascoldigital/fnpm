@@ -1020,7 +1020,7 @@ fn sync_target_lockfile(config: &Config) -> Result<()> {
             let age_args =
                 package_manager::release_age_args(config, target_pm, target_pm).unwrap_or_default();
             let status = match target_pm {
-                "npm" => Command::new("npm")
+                "npm" => Command::new(package_manager::node_tool("npm"))
                     .args(["install", "--package-lock-only", "--ignore-scripts"])
                     .args(&age_args)
                     .env("FNPM_HOOK_ACTIVE", "1")

@@ -237,7 +237,7 @@ impl PackageManager for NpmManager {
     }
 
     fn execute(&self, command: String, args: Vec<String>) -> Result<()> {
-        let mut cmd = Command::new("npx");
+        let mut cmd = Command::new(crate::package_manager::node_tool("npx"));
         cmd.arg(&command);
         cmd.args(&args);
         cmd.env("FNPM_HOOK_ACTIVE", "1"); // Prevent hook recursion
