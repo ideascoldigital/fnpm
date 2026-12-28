@@ -1171,3 +1171,237 @@ fn scan_reports_dependencies_that_are_not_installed() {
         "{report}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Changing the workspace: fnpm add/remove in members, fnpm new, unlisted dirs
+// ---------------------------------------------------------------------------
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn add_inside_a_member_links_workspace_packages_there() {
+    if !npm_available() {
+        eprintln!("npm not found, skipping");
+        return;
+    }
+    let dir = monorepo(SLOW_UI_BUILD);
+    let root_before = fs::read_to_string(dir.path().join("package.json")).unwrap();
+    let output = fnpm(&dir.path().join("apps/docs"))
+        .args(["add", "@acme/ui", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(report["decision"], "installed");
+    assert_eq!(
+        report["targets"],
+        json!([{"name": "docs", "path": "apps/docs", "linked": ["@acme/ui"]}])
+    );
+    // A link is written, never fetched from the registry, and only in docs.
+    let docs = read_json(&dir.path().join("apps/docs/package.json"));
+    assert_eq!(docs["dependencies"], json!({"@acme/ui": "*"}));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("package.json")).unwrap(),
+        root_before
+    );
+    assert!(dir
+        .path()
+        .join("node_modules/@acme/ui/package.json")
+        .exists());
+
+    // Removing it again, by filter from the root.
+    let output = fnpm(dir.path())
+        .args(["remove", "@acme/ui", "--filter", "docs"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let docs = read_json(&dir.path().join("apps/docs/package.json"));
+    assert!(docs["dependencies"].get("@acme/ui").is_none(), "{docs}");
+
+    let output = fnpm(dir.path())
+        .args(["remove", "@acme/ui", "--filter", "docs"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("no selected workspace package depends on @acme/ui"));
+}
+
+#[test]
+fn add_filter_dry_run_names_the_targets_and_writes_nothing() {
+    let dir = monorepo(SLOW_UI_BUILD);
+    let before = fs::read_to_string(dir.path().join("apps/docs/package.json")).unwrap();
+    let output = fnpm(dir.path())
+        .args([
+            "add",
+            "@acme/ui",
+            "-D",
+            "--filter",
+            "./apps/*",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(report["decision"], "audited");
+    let targets: Vec<&str> = report["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(targets, vec!["docs", "web"]);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("apps/docs/package.json")).unwrap(),
+        before
+    );
+    assert!(!dir.path().join("node_modules").exists());
+}
+
+#[test]
+fn add_errors_in_a_workspace_are_clear() {
+    let dir = monorepo(SLOW_UI_BUILD);
+    let run = |cwd: &Path, args: &[&str]| {
+        let output = fnpm(cwd).args(args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stderr).to_string()
+    };
+    let ui = dir.path().join("packages/ui");
+    assert!(run(&ui, &["add", "@acme/ui"]).contains("cannot depend on itself"));
+    assert!(run(dir.path(), &["add", "zod", "--filter", "nope"]).contains("nope"));
+    assert!(run(dir.path(), &["add", "zod", "-g", "--filter", "web"]).contains("-g cannot"));
+    assert!(run(dir.path(), &["add", "@acme/ui@^1", "--filter", "web"]).contains("version range"));
+    let outside = TempDir::new().unwrap();
+    assert!(run(outside.path(), &["add", "zod", "--filter", "web"]).contains("need a monorepo"));
+}
+
+#[test]
+fn new_creates_a_named_linked_member() {
+    if !npm_available() {
+        eprintln!("npm not found, skipping");
+        return;
+    }
+    let dir = monorepo(SLOW_UI_BUILD);
+    let output = fnpm(&dir.path().join("apps/web"))
+        .args(["new", "../admin", "--with", "@acme/ui", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(report["command"], "new");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["name"], "admin");
+    assert_eq!(report["path"], "apps/admin");
+    assert_eq!(report["linked"], json!(["@acme/ui"]));
+    assert_eq!(report["installed"], true);
+    assert_eq!(
+        read_json(&dir.path().join("apps/admin/package.json")),
+        json!({"name": "admin", "version": "0.0.0", "private": true, "dependencies": {"@acme/ui": "*"}})
+    );
+    assert!(dir.path().join("node_modules/admin").exists());
+
+    let output = fnpm(dir.path()).args(["graph", "--json"]).output().unwrap();
+    let graph = stdout_json(&output);
+    let admin = graph["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "admin")
+        .expect("admin is a workspace package");
+    assert_eq!(admin["dependencies"], json!(["@acme/ui"]));
+}
+
+#[test]
+fn new_checks_everything_before_writing() {
+    let dir = monorepo(SLOW_UI_BUILD);
+    let run = |args: &[&str]| {
+        let output = fnpm(dir.path()).args(args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stderr).to_string()
+    };
+    let err = run(&["new", "services/api"]);
+    assert!(
+        err.contains("no pattern in package.json includes it"),
+        "{err}"
+    );
+    assert!(err.contains("services/*"), "{err}");
+    assert!(run(&["new", "apps/web"]).contains("not empty"));
+    assert!(run(&["new", "apps/x", "--name", "web"]).contains("already exists"));
+    assert!(run(&["new", "apps/x", "--name", "Bad Name"]).contains("invalid package name"));
+    assert!(run(&["new", "apps/x", "--with", "ghost"]).contains("not a workspace package"));
+    assert!(run(&["new", "../out"]).contains("outside the workspace root"));
+    assert!(!dir.path().join("services").exists());
+    assert!(!dir.path().join("apps/x").exists());
+
+    // --dry-run with a scaffolder: the plan, nothing run or written.
+    let output = fnpm(dir.path())
+        .args([
+            "new",
+            "apps/admin",
+            "--from",
+            "vite",
+            "--dry-run",
+            "--json",
+            "--",
+            "--template",
+            "react-ts",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(report["scaffolder"], "create-vite");
+    assert_eq!(report["dry_run"], true);
+    assert!(!dir.path().join("apps/admin").exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("create-vite apps/admin --template react-ts"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn graph_points_out_directories_the_workspace_does_not_include() {
+    let Some(dir) = git_monorepo() else { return };
+    let root = dir.path();
+    write_json(
+        &root.join("services/api/package.json"),
+        json!({"name": "api"}),
+    );
+    // Not candidates: fixtures inside a member, node_modules, ignored dirs.
+    write_json(
+        &root.join("apps/web/fixtures/x/package.json"),
+        json!({"name": "x"}),
+    );
+    write_json(
+        &root.join("node_modules/dep/package.json"),
+        json!({"name": "dep"}),
+    );
+    fs::write(
+        root.join(".gitignore"),
+        "dist.txt\nruns.log\nnode_modules\nbuild\n",
+    )
+    .unwrap();
+    write_json(&root.join("build/out/package.json"), json!({"name": "out"}));
+
+    let output = fnpm(root).args(["graph", "--json"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout_json(&output)["unlisted"], json!(["services/api"]));
+
+    let output = fnpm(root).args(["graph"]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Not in the workspace:"), "{text}");
+    assert!(text.contains("services/api"), "{text}");
+
+    // Covered once the workspace includes it.
+    write_json(
+        &root.join("package.json"),
+        json!({"name": "root", "private": true, "workspaces": ["apps/*", "packages/*", "services/*"]}),
+    );
+    let output = fnpm(root).args(["graph", "--json"]).output().unwrap();
+    assert!(stdout_json(&output).get("unlisted").is_none());
+}

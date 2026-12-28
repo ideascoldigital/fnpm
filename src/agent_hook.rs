@@ -670,6 +670,10 @@ enum Install {
         packages: Vec<String>,
         dev: bool,
         global: bool,
+        /// Monorepo: the workspace packages it adds to (`--filter`).
+        filters: Vec<String>,
+        /// Monorepo: the root's package.json (pnpm `-w`).
+        workspace_root: bool,
     },
     /// Install whatever package.json / the lockfile asks for.
     Project,
@@ -691,6 +695,8 @@ fn add_or_project(pm: &str, rest: &[String], global: bool) -> Install {
                 || (pm == "bun" && has_any(rest, &["-d", "--development"])),
             packages,
             global,
+            filters: Vec::new(),
+            workspace_root: false,
         }
     }
 }
@@ -700,8 +706,68 @@ fn has_value(args: &[String], flag: &str, value: &str) -> bool {
         || args.windows(2).any(|w| w[0] == flag && w[1] == value)
 }
 
+/// The workspace packages an invocation targets, as `fnpm add` flags:
+/// pnpm/bun `--filter`, npm `-w` / `--workspace` (`--workspaces`: all),
+/// yarn `workspace <name>`, and pnpm's `-w` (the root).
+fn workspace_targets(pm: &str, args: &[String]) -> (Vec<String>, bool) {
+    let mut filters = Vec::new();
+    let mut root = false;
+    let npm_workspace = |value: &str| -> String {
+        if !value.starts_with('@') && (value.contains('/') || value.starts_with('.')) {
+            format!("./{}", value.trim_start_matches("./"))
+        } else {
+            value.to_string()
+        }
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = args.get(i + 1).map(String::as_str);
+        match (pm, a) {
+            ("pnpm" | "bun", "--filter") | ("pnpm", "-F") => {
+                filters.extend(next.map(str::to_string));
+                i += 1;
+            }
+            ("pnpm" | "bun", _) if a.starts_with("--filter=") => {
+                filters.push(a["--filter=".len()..].to_string())
+            }
+            ("pnpm", "-w" | "--workspace-root") => root = true,
+            ("npm", "-w" | "--workspace") => {
+                filters.extend(next.map(npm_workspace));
+                i += 1;
+            }
+            ("npm", _) if a.starts_with("--workspace=") => {
+                filters.push(npm_workspace(&a["--workspace=".len()..]))
+            }
+            ("npm", "-ws" | "--workspaces") => filters.push("*".to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+    if pm == "yarn" {
+        if let (Some("workspace"), rest) = subcommand(pm, args) {
+            filters.extend(rest.first().cloned());
+        }
+    }
+    (filters, root)
+}
+
 /// Does this package manager invocation install packages?
 fn classify_pm(pm: &str, args: &[String]) -> Option<Install> {
+    let mut install = classify_pm_command(pm, args)?;
+    if let Install::Add {
+        filters,
+        workspace_root,
+        global: false,
+        ..
+    } = &mut install
+    {
+        (*filters, *workspace_root) = workspace_targets(pm, args);
+    }
+    Some(install)
+}
+
+fn classify_pm_command(pm: &str, args: &[String]) -> Option<Install> {
     let (sub, rest) = subcommand(pm, args);
     if wants_help(rest) || (sub.is_none() && wants_help(args)) {
         return None;
@@ -753,17 +819,19 @@ fn classify_pm(pm: &str, args: &[String]) -> Option<Install> {
             Some("up") | Some("upgrade") | Some("upgrade-interactive") => Some(Install::Update {
                 packages: positionals(pm, rest),
             }),
-            Some("global") => match classify_pm(pm, rest)? {
+            Some("global") => match classify_pm_command(pm, rest)? {
                 Install::Add { packages, dev, .. } => Some(Install::Add {
                     packages,
                     dev,
                     global: true,
+                    filters: Vec::new(),
+                    workspace_root: false,
                 }),
                 Install::Project | Install::Frozen => None,
                 other => Some(other),
             },
             // `yarn workspace <name> <command>`
-            Some("workspace") => classify_pm(pm, rest.get(1..)?),
+            Some("workspace") => classify_pm_command(pm, rest.get(1..)?),
             Some(_) => None,
         },
         "bun" => match sub? {
@@ -827,6 +895,8 @@ impl Install {
                 packages,
                 dev,
                 global,
+                filters,
+                workspace_root,
             } => {
                 let mut cmd = String::from("fnpm add");
                 if packages.is_empty() {
@@ -841,6 +911,13 @@ impl Install {
                 }
                 if *global {
                     cmd.push_str(" -g");
+                }
+                for filter in filters {
+                    cmd.push_str(" --filter ");
+                    cmd.push_str(&shell_quote(filter));
+                }
+                if *workspace_root {
+                    cmd.push_str(" -w");
                 }
                 cmd.push_str(" --json --yes");
                 (
@@ -1227,6 +1304,54 @@ mod tests {
         assert!(r.contains("`fnpm add react --json --yes`"), "{r}");
         let r = reason("pnpm add zod");
         assert!(r.contains("fnpm setup pnpm --no-hooks"), "{r}");
+        assert!(r.contains("add_package"), "{r}");
+        assert!(r.contains("`fnpm allow`"), "{r}");
+    }
+
+    #[test]
+    fn suggestions_keep_the_workspace_package() {
+        for (cmd, want) in [
+            (
+                "pnpm --filter web add zod",
+                "`fnpm add zod --filter web --json --yes`",
+            ),
+            (
+                "pnpm add zod --filter=@acme/ui -D",
+                "`fnpm add zod -D --filter @acme/ui --json --yes`",
+            ),
+            (
+                "pnpm add -w typescript",
+                "`fnpm add typescript -w --json --yes`",
+            ),
+            (
+                "npm -w apps/web i lodash",
+                "`fnpm add lodash --filter ./apps/web --json --yes`",
+            ),
+            (
+                "npm i lodash --workspace=web",
+                "`fnpm add lodash --filter web --json --yes`",
+            ),
+            (
+                "npm i lodash --workspaces",
+                "`fnpm add lodash --filter '*' --json --yes`",
+            ),
+            (
+                "yarn workspace web add react",
+                "`fnpm add react --filter web --json --yes`",
+            ),
+            (
+                "bun add hono --filter api",
+                "`fnpm add hono --filter api --json --yes`",
+            ),
+        ] {
+            let r = reason(cmd);
+            assert!(r.contains(want), "{cmd}: {r}");
+        }
+    }
+
+    #[test]
+    fn suggestions_carry_the_setup_hint() {
+        let r = reason("pnpm add zod");
         assert!(r.contains("add_package"), "{r}");
         assert!(r.contains("`fnpm allow`"), "{r}");
     }

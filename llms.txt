@@ -31,7 +31,7 @@ Do not use `--no-audit` to get past a block. Full reference: docs/AGENTS.md.
 
 MCP: `fnpm mcp` runs a stdio MCP server with the tools audit_package,
 add_package, install, scan_installed, allow_package, list_allowed,
-adapt_package, workspace_graph, run_script and package_age (register with `claude mcp add fnpm -- fnpm mcp`). A blocked
+adapt_package, create_package, workspace_graph, run_script and package_age (register with `claude mcp add fnpm -- fnpm mcp`). A blocked
 result has `isError: false` and `decision: "blocked"`. See docs/MCP.md.
 
 Claude Code plugin (`/plugin marketplace add ideascoldigital/fnpm`, then
@@ -65,6 +65,7 @@ src/
 ├── task_cache.rs        # task cache: SHA-256 input keys, snapshot outputs, replay, signed artifacts
 ├── remote_cache.rs      # remote cache client (Turborepo API: GET/HEAD/PUT /v8/artifacts/<hash>)
 ├── workspace_cli.rs     # `fnpm run -r/--filter` and `fnpm graph` (human + JSON)
+├── workspace_deps.rs    # `fnpm add/remove --filter` in members, `fnpm new`
 ├── package_manager.rs   # Package manager trait + supply-chain gate
 └── package_managers/    # npm, yarn, pnpm, bun, deno
 ```
@@ -107,7 +108,7 @@ src/
 
 - [README.md](README.md) - Main documentation
 - [docs/AGENTS.md](docs/AGENTS.md) - JSON output, non-interactive mode, `fnpm allow`, exit codes
-- [docs/MONOREPO.md](docs/MONOREPO.md) - Monorepos: `fnpm graph`, `fnpm run -r/--filter`, JSON reports, design rules
+- [docs/MONOREPO.md](docs/MONOREPO.md) - Monorepos: `fnpm graph`, `fnpm run -r/--filter`, `fnpm add --filter`, `fnpm new`, JSON reports, design rules
 - [docs/MCP.md](docs/MCP.md) - `fnpm mcp` server: tools, registration, blocked-vs-error semantics
 - [docs/CLAUDE_CODE.md](docs/CLAUDE_CODE.md) - Claude Code plugin: MCP server, `fnpm` skill, install hook
 - [docs/SECURITY.md](docs/SECURITY.md) - Security architecture and features
@@ -145,7 +146,9 @@ fnpm run <script> --affected         # monorepo: changed since main + dependents
 fnpm run <script> -r --cache         # monorepo: restore unchanged tasks from the local cache
 fnpm run test -F web --with-deps build  # monorepo: build web's dependencies, then test web (turbo.json/nx.json dependsOn also followed; --only ignores them)
 FNPM_REMOTE_CACHE_URL=… FNPM_REMOTE_CACHE_TOKEN=… fnpm run build -r --cache   # + remote cache
-fnpm graph --json                    # monorepo: packages, edges, order
+fnpm graph --json                    # monorepo: packages, edges, order (+ unlisted dirs)
+fnpm add <pkg> --filter web --json   # monorepo: into one workspace package (workspace packages linked, never fetched)
+fnpm new apps/admin --from vite      # monorepo: new package, audited create-* scaffolder
 fnpm dlx <command>   # audited; hooks also audit npx, pnpx, bunx, dx, <pm> dlx, bun x
 
 # Diagnostics

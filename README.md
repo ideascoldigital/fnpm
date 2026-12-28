@@ -203,7 +203,7 @@ fnpm add sharp --yes --json              # install; reviewed exception no longer
 fnpm scan --max-risk medium              # CI gate: exit 2 if node_modules has worse
 ```
 
-For agents that speak the Model Context Protocol, `fnpm mcp` exposes the same workflow as tools (`audit_package`, `add_package`, `allow_package`, `scan_installed`, …), plus `workspace_graph` and `run_script` for monorepos:
+For agents that speak the Model Context Protocol, `fnpm mcp` exposes the same workflow as tools (`audit_package`, `add_package`, `allow_package`, `scan_installed`, …), plus `workspace_graph`, `run_script` and `create_package` for monorepos:
 
 ```bash
 claude mcp add fnpm -- fnpm mcp
@@ -229,6 +229,8 @@ fnpm run test --filter web...    # web and what it depends on (pnpm selector syn
 fnpm run build -r --dry-run      # the plan, without running it
 fnpm run test --affected         # only what changed since main + its dependents
 fnpm run build -r --cache        # skip what did not change (local cache, no config)
+fnpm add zod --filter web        # audited, then added to web only
+fnpm new apps/admin --from vite  # a new package: audited scaffolder, named and linked like its siblings
 ```
 
 **[Monorepo guide →](docs/MONOREPO.md)**
@@ -240,7 +242,7 @@ fnpm run build -r --cache        # skip what did not change (local cache, no con
 | `fnpm` | Interactive setup wizard |
 | `fnpm setup <pm>` | Setup with specific package manager (npm/yarn/pnpm/bun/deno) |
 | `fnpm install` | Install dependencies |
-| `fnpm add <pkg>` | Add package (`-D` dev, `--dry-run` audit only, `--max-risk <level>`) |
+| `fnpm add <pkg>` | Add package (`-D` dev, `--dry-run` audit only, `--max-risk <level>`; monorepo: `--filter <sel>` or from inside a member, `-w` for the root) |
 | `fnpm allow <pkg>@<ver> --reason "..."` | Record a reviewed exception (`--list`, `--remove`) |
 | `fnpm scan` | Audit installed dependencies (`--max-risk` to fail CI) |
 | `fnpm scan -r` / `--filter <sel>` / `--affected` | Monorepo: audit what each workspace package depends on, as installed |
@@ -252,7 +254,8 @@ fnpm run build -r --cache        # skip what did not change (local cache, no con
 | `fnpm run <script> --affected [--base <ref>]` | Only packages changed since a git ref, and their dependents |
 | `fnpm run <script> --filter <sel> --with-deps build` | First run `build` in the packages each task depends on; an existing `turbo.json` / `nx.json` `dependsOn` is followed too (`--only` ignores it) |
 | `fnpm run <script> -r --cache` | Restore unchanged tasks (outputs + log) from the local cache, and from a remote one when `FNPM_REMOTE_CACHE_URL` is set |
-| `fnpm graph` | Show workspace packages, dependencies and build order (`--affected` too) |
+| `fnpm graph` | Show workspace packages, dependencies and build order (`--affected` too); points out directories the workspace does not include |
+| `fnpm new <dir> [--from <scaffolder>] [--with <pkg>]` | Monorepo: create a workspace package, empty or from an audited `create-*` scaffolder |
 | `fnpm dlx <cmd>` | Execute command (like npx), audited first. Hooks also audit `npx`, `pnpx`, `bunx`, `dx`, `pnpm dlx`, `yarn dlx`, `bun x` |
 | `fnpm doctor` | Run diagnostics + drama score detection |
 | `fnpm doctor --fix [--keep <pm>]` | Remove conflicting lockfiles, keep one |
@@ -290,6 +293,7 @@ src/
 ├── lockfile_diff.rs     # Which packages a pnpm/npm lockfile change touches
 ├── task_cache.rs        # Local task cache: input hashes, output capture, replay
 ├── remote_cache.rs      # Remote task cache over HTTP (Turborepo API)
+├── workspace_deps.rs    # fnpm add/remove in workspace packages, fnpm new
 ├── package_manager.rs   # Package manager trait
 └── package_managers/    # npm, yarn, pnpm, bun, deno implementations
 ```

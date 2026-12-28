@@ -211,7 +211,7 @@ impl PackageManager for YarnManager {
             cmd.arg("dlx");
         } else {
             // Yarn 1.x - use npx as fallback
-            cmd = Command::new("npx");
+            cmd = Command::new(crate::package_manager::node_tool("npx"));
         }
 
         cmd.arg(&command);

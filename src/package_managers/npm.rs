@@ -74,33 +74,17 @@ impl NpmManager {
             }
         }
 
-        // Search in PATH, excluding .fnpm directories
-        if let Ok(path_env) = env::var("PATH") {
-            let current_dir = env::current_dir().ok();
-
-            for path in path_env.split(':') {
-                // Skip .fnpm directories
-                if path.contains(".fnpm") {
-                    continue;
-                }
-
-                // Skip current directory's .fnpm if we're in a project
-                if let Some(ref cwd) = current_dir {
-                    let fnpm_dir = cwd.join(".fnpm");
-                    if fnpm_dir == std::path::Path::new(path) {
-                        continue;
-                    }
-                }
-
-                let npm_path = PathBuf::from(path).join("npm");
-                if npm_path.exists() {
-                    return npm_path.to_string_lossy().to_string();
-                }
-            }
+        // Search PATH (npm.cmd on Windows), skipping fnpm's own hooks.
+        if let Ok(npm) = crate::exec_intercept::find_real_binary("npm") {
+            return npm.to_string_lossy().to_string();
         }
 
-        // Fallback to just "npm" and hope for the best
-        "npm".to_string()
+        // `Command` does not find `npm.cmd` by itself on Windows.
+        if cfg!(windows) {
+            "npm.cmd".to_string()
+        } else {
+            "npm".to_string()
+        }
     }
 }
 
@@ -253,7 +237,7 @@ impl PackageManager for NpmManager {
     }
 
     fn execute(&self, command: String, args: Vec<String>) -> Result<()> {
-        let mut cmd = Command::new("npx");
+        let mut cmd = Command::new(crate::package_manager::node_tool("npx"));
         cmd.arg(&command);
         cmd.args(&args);
         cmd.env("FNPM_HOOK_ACTIVE", "1"); // Prevent hook recursion

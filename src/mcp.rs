@@ -241,7 +241,80 @@ impl<R: Runner> Server<R> {
                     a.push("-D".to_string());
                 }
                 push_max_risk(&mut a, args)?;
+                let filtered = push_filters(&mut a, args)?;
+                if opt_bool(args, "workspace_root")? {
+                    if filtered {
+                        return Err(invalid_params(
+                            "workspace_root and filter exclude each other",
+                        ));
+                    }
+                    a.push("--workspace-root".to_string());
+                }
                 push_packages(&mut a, args)?;
+                a
+            }
+            "create_package" => {
+                let dir = required_str(args, "dir")?;
+                if dir.trim().is_empty()
+                    || dir.starts_with('-')
+                    || dir.chars().any(char::is_control)
+                {
+                    return Err(invalid_params(format!("invalid dir: {dir:?}")));
+                }
+                let mut a = vec!["new".to_string()];
+                if let Some(from) = opt_str(args, "from")? {
+                    validate_package_spec(from)?;
+                    a.push(format!("--from={from}"));
+                }
+                if let Some(name) = opt_str(args, "name")? {
+                    validate_package_name(name)?;
+                    a.push(format!("--name={name}"));
+                }
+                match args.get("with") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Array(items)) => {
+                        for item in items {
+                            let dep = item.as_str().ok_or_else(|| {
+                                invalid_params("with must be a list of package names")
+                            })?;
+                            validate_package_spec(dep)?;
+                            a.push(format!("--with={dep}"));
+                        }
+                    }
+                    Some(_) => return Err(invalid_params("with must be a list of package names")),
+                }
+                for (key, flag) in [("no_install", "--no-install"), ("dry_run", "--dry-run")] {
+                    if opt_bool(args, key)? {
+                        a.push(flag.to_string());
+                    }
+                }
+                a.push(dir.to_string());
+                // Scaffolder arguments go after `--`, where fnpm stops reading flags.
+                let mut rest = Vec::new();
+                match args.get("scaffolder_args") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Array(items)) => {
+                        for item in items {
+                            let arg = item
+                                .as_str()
+                                .filter(|s| !s.chars().any(char::is_control))
+                                .ok_or_else(|| {
+                                    invalid_params("scaffolder_args must be a list of strings")
+                                })?;
+                            rest.push(arg.to_string());
+                        }
+                    }
+                    Some(_) => {
+                        return Err(invalid_params("scaffolder_args must be a list of strings"))
+                    }
+                }
+                if !rest.is_empty() {
+                    if args.get("from").is_none() {
+                        return Err(invalid_params("scaffolder_args need from"));
+                    }
+                    a.push("--".to_string());
+                    a.extend(rest);
+                }
                 a
             }
             "install" => vec!["install".to_string()],
@@ -538,6 +611,28 @@ fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str
 /// Append the workspace selection (`filter`, `affected`, `base`, `head`).
 /// Returns whether it narrows the packages (else a run covers them all).
 fn push_selection(out: &mut Vec<String>, args: &Map<String, Value>) -> Result<bool, RpcError> {
+    let mut narrowed = push_filters(out, args)?;
+    let affected = opt_bool(args, "affected")?;
+    if affected {
+        out.push("--affected".to_string());
+        narrowed = true;
+    }
+    if let Some(base) = opt_str(args, "base")? {
+        if !affected {
+            return Err(invalid_params("base needs affected: true"));
+        }
+        validate_git_ref(base)?;
+        out.push(format!("--base={base}"));
+    }
+    if let Some(head) = opt_str(args, "head")? {
+        validate_git_ref(head)?;
+        out.push(format!("--head={head}"));
+    }
+    Ok(narrowed)
+}
+
+/// `filter`: one `--filter=<selector>` per entry. Returns whether any was given.
+fn push_filters(out: &mut Vec<String>, args: &Map<String, Value>) -> Result<bool, RpcError> {
     let mut narrowed = false;
     match args.get("filter") {
         None | Some(Value::Null) => {}
@@ -556,22 +651,6 @@ fn push_selection(out: &mut Vec<String>, args: &Map<String, Value>) -> Result<bo
             }
         }
         Some(_) => return Err(invalid_params("filter must be a list of selectors")),
-    }
-    let affected = opt_bool(args, "affected")?;
-    if affected {
-        out.push("--affected".to_string());
-        narrowed = true;
-    }
-    if let Some(base) = opt_str(args, "base")? {
-        if !affected {
-            return Err(invalid_params("base needs affected: true"));
-        }
-        validate_git_ref(base)?;
-        out.push(format!("--base={base}"));
-    }
-    if let Some(head) = opt_str(args, "head")? {
-        validate_git_ref(head)?;
-        out.push(format!("--head={head}"));
     }
     Ok(narrowed)
 }
@@ -819,6 +898,12 @@ pub fn tool_definitions() -> Value {
                     "packages": packages_schema(),
                     "dev": { "type": "boolean", "description": "Save as a devDependency." },
                     "max_risk": max_risk_schema("Default: low."),
+                    "filter": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Monorepo: the workspace packages to add to, as pnpm-style selectors (name, @scope/*, ./dir). Default: the member cwd is in, or the project at cwd. Workspace packages named in packages are linked (workspace:* / *), never fetched from the registry."
+                    },
+                    "workspace_root": { "type": "boolean", "description": "Monorepo: add to the root package.json, even when cwd is inside a member." },
                     "cwd": cwd_schema()
                 },
                 "required": ["packages"],
@@ -889,6 +974,27 @@ pub fn tool_definitions() -> Value {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "create_package",
+            "title": "Add a package to the monorepo",
+            "description": "Create a workspace package (fnpm new): an empty one (package.json with name, version 0.0.0, private) or, with from, the output of a create-* scaffolder (npm init naming: vite runs create-vite), which is audited before it runs and blocked above the risk policy. Checks first that dir is free and covered by the workspace patterns, and that name is free. Names it like its siblings (shared scope) unless name is given, links the with packages, removes lockfiles/node_modules the scaffolder left in it, and installs at the root. Returns { name, path, scaffolder, linked, removed, installed }. Scaffolders run unattended (stdin closed): pass the arguments that make them non-interactive in scaffolder_args.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Directory of the new package, relative to cwd, e.g. apps/admin." },
+                    "from": { "type": "string", "description": "Scaffolder: vite, next-app, astro, @scope/app... (create-* added like npm init); a version may be pinned (vite@6)." },
+                    "name": { "type": "string", "description": "Package name. Default: the directory name under the scope most workspace packages share." },
+                    "with": { "type": "array", "items": { "type": "string" }, "description": "Workspace packages it depends on (linked)." },
+                    "scaffolder_args": { "type": "array", "items": { "type": "string" }, "description": "Arguments for the scaffolder, e.g. [\"--template\", \"react-ts\"]. Needs from." },
+                    "no_install": { "type": "boolean", "description": "Skip the install at the root." },
+                    "dry_run": { "type": "boolean", "description": "Report the plan; create nothing." },
+                    "cwd": cwd_schema()
+                },
+                "required": ["dir"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
         },
         {
             "name": "workspace_graph",
@@ -1102,6 +1208,7 @@ mod tests {
                 "allow_package",
                 "list_allowed",
                 "adapt_package",
+                "create_package",
                 "workspace_graph",
                 "run_script",
                 "package_age"
@@ -1257,6 +1364,101 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(error_code(&reply), INVALID_PARAMS);
+    }
+
+    #[test]
+    fn add_package_targets_workspace_packages() {
+        let fake = FakeRunner::answering(0, RUN_REPORT, "");
+        let srv = server(&fake);
+        srv.handle_message(&call(
+            "add_package",
+            json!({ "packages": ["zod", "@acme/ui"], "filter": ["web", "./apps/*"], "dev": true }),
+        ))
+        .unwrap();
+        assert_eq!(
+            args_of(&fake, 0),
+            vec![
+                "add",
+                "-D",
+                "--filter=web",
+                "--filter=./apps/*",
+                "--json",
+                "--yes",
+                "--",
+                "zod",
+                "@acme/ui"
+            ]
+        );
+        srv.handle_message(&call(
+            "add_package",
+            json!({ "packages": ["typescript"], "workspace_root": true }),
+        ))
+        .unwrap();
+        assert_eq!(
+            args_of(&fake, 1),
+            vec![
+                "add",
+                "--workspace-root",
+                "--json",
+                "--yes",
+                "--",
+                "typescript"
+            ]
+        );
+        let reply = srv
+            .handle_message(&call(
+                "add_package",
+                json!({ "packages": ["x"], "filter": ["web"], "workspace_root": true }),
+            ))
+            .unwrap();
+        assert_eq!(error_code(&reply), INVALID_PARAMS);
+    }
+
+    #[test]
+    fn create_package_builds_fnpm_new() {
+        let fake = FakeRunner::answering(0, RUN_REPORT, "");
+        let srv = server(&fake);
+        srv.handle_message(&call(
+            "create_package",
+            json!({
+                "dir": "apps/admin",
+                "from": "vite",
+                "name": "@acme/admin",
+                "with": ["@acme/ui"],
+                "scaffolder_args": ["--template", "react-ts"],
+                "dry_run": true
+            }),
+        ))
+        .unwrap();
+        assert_eq!(
+            args_of(&fake, 0),
+            vec![
+                "new",
+                "--from=vite",
+                "--name=@acme/admin",
+                "--with=@acme/ui",
+                "--dry-run",
+                "apps/admin",
+                "--json",
+                "--yes",
+                "--",
+                "--template",
+                "react-ts"
+            ]
+        );
+        for bad in [
+            json!({}),
+            json!({ "dir": "--help" }),
+            json!({ "dir": "apps/x", "from": "-e" }),
+            json!({ "dir": "apps/x", "name": "x@1" }),
+            json!({ "dir": "apps/x", "with": "ui" }),
+            json!({ "dir": "apps/x", "scaffolder_args": ["--x"] }),
+        ] {
+            let reply = srv
+                .handle_message(&call("create_package", bad.clone()))
+                .unwrap();
+            assert_eq!(error_code(&reply), INVALID_PARAMS, "{bad}");
+        }
     }
 
     #[test]

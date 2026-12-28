@@ -36,6 +36,7 @@ pub mod ui;
 pub mod workspace;
 pub mod workspace_audit;
 mod workspace_cli;
+pub mod workspace_deps;
 use config::Config;
 use detector::{cleanup_environment, detect_project_state};
 use doctor::run_doctor;
@@ -43,6 +44,7 @@ use hooks::HookManager;
 use package_manager::create_package_manager;
 use report::{Decision, ReportContext};
 use security::{PackageAudit, RiskLevel, SecurityScanner};
+use workspace::Workspace;
 
 #[derive(Parser)]
 #[command(
@@ -159,6 +161,8 @@ fn run_command(command: Commands) -> Result<()> {
             adapter,
             dry_run,
             max_risk,
+            filter,
+            workspace_root,
         } => execute_add(
             package,
             AddOptions {
@@ -170,6 +174,8 @@ fn run_command(command: Commands) -> Result<()> {
                 adapter,
                 dry_run,
                 max_risk: max_risk.unwrap_or(RiskLevel::Low),
+                filter,
+                workspace_root,
             },
         )?,
         Commands::Allow {
@@ -180,7 +186,28 @@ fn run_command(command: Commands) -> Result<()> {
             remove,
         } => execute_allow(package, reason, any_version, list, remove)?,
         Commands::Adapt { package, ai } => execute_adapt(&package, ai)?,
-        Commands::Remove { package } => execute_remove(package)?,
+        Commands::Remove {
+            package,
+            filter,
+            workspace_root,
+        } => execute_remove(package, filter, workspace_root)?,
+        Commands::New {
+            dir,
+            from,
+            name,
+            with,
+            no_install,
+            dry_run,
+            args,
+        } => execute_new(NewArgs {
+            dir,
+            from,
+            name,
+            with,
+            no_install,
+            dry_run,
+            args,
+        })?,
         Commands::Cache => execute_cache()?,
         Commands::Run {
             script,
@@ -328,6 +355,12 @@ fn show_custom_help() {
         "{} {}",
         "  graph".bright_cyan().bold(),
         "Show the monorepo's workspace packages and build order".bright_white()
+    );
+    println!(
+        "{} {}",
+        "  new".bright_cyan().bold(),
+        "Create a workspace package in a monorepo (--from vite runs create-vite, audited)"
+            .bright_white()
     );
     println!(
         "{} {}",
@@ -502,6 +535,20 @@ enum Commands {
             help = "Highest risk accepted without review: safe, low (default), medium, high, critical"
         )]
         max_risk: Option<RiskLevel>,
+        #[arg(
+            short = 'F',
+            long = "filter",
+            value_name = "SELECTOR",
+            help = "Monorepo: add to these workspace packages (same syntax as fnpm run --filter); repeatable. Inside a member, that member is the default"
+        )]
+        filter: Vec<String>,
+        #[arg(
+            short = 'w',
+            long = "workspace-root",
+            conflicts_with = "filter",
+            help = "Monorepo: add to the workspace root's package.json, even from inside a member"
+        )]
+        workspace_root: bool,
     },
     /// Record a reviewed exception so a package's findings stop blocking installs
     #[command(
@@ -609,6 +656,56 @@ enum Commands {
     Remove {
         #[arg(required = true)]
         package: Vec<String>,
+        #[arg(
+            short = 'F',
+            long = "filter",
+            value_name = "SELECTOR",
+            help = "Monorepo: remove from these workspace packages (same syntax as fnpm run --filter); repeatable. Inside a member, that member is the default"
+        )]
+        filter: Vec<String>,
+        #[arg(
+            short = 'w',
+            long = "workspace-root",
+            conflicts_with = "filter",
+            help = "Monorepo: remove from the workspace root's package.json, even from inside a member"
+        )]
+        workspace_root: bool,
+    },
+    /// Create a workspace package
+    #[command(
+        about = "Monorepo: create a workspace package, empty or with a create-* scaffolder",
+        name = "new"
+    )]
+    New {
+        #[arg(help = "Directory of the new package, e.g. apps/admin")]
+        dir: String,
+        #[arg(
+            long,
+            value_name = "SCAFFOLDER",
+            help = "Scaffold it with a create-* package, audited first (like npm init: vite runs create-vite)"
+        )]
+        from: Option<String>,
+        #[arg(
+            long,
+            help = "Package name (default: the directory name, under the scope most workspace packages share)"
+        )]
+        name: Option<String>,
+        #[arg(
+            long = "with",
+            value_name = "PACKAGE",
+            value_delimiter = ',',
+            help = "Workspace packages it depends on, linked; repeatable or comma-separated"
+        )]
+        with: Vec<String>,
+        #[arg(
+            long = "no-install",
+            help = "Do not install afterwards (the workspace links appear on the next install)"
+        )]
+        no_install: bool,
+        #[arg(long = "dry-run", help = "Print the plan without creating anything")]
+        dry_run: bool,
+        #[arg(last = true, help = "Arguments for the scaffolder, after --")]
+        args: Vec<String>,
     },
     /// Show npm cache information
     #[command(about = "Display information about the npm cache", name = "cache")]
@@ -923,7 +1020,7 @@ fn sync_target_lockfile(config: &Config) -> Result<()> {
             let age_args =
                 package_manager::release_age_args(config, target_pm, target_pm).unwrap_or_default();
             let status = match target_pm {
-                "npm" => Command::new("npm")
+                "npm" => Command::new(package_manager::node_tool("npm"))
                     .args(["install", "--package-lock-only", "--ignore-scripts"])
                     .args(&age_args)
                     .env("FNPM_HOOK_ACTIVE", "1")
@@ -1501,6 +1598,10 @@ struct AddOptions {
     dry_run: bool,
     /// Highest risk level accepted without review.
     max_risk: RiskLevel,
+    /// Monorepo: the workspace packages to add to.
+    filter: Vec<String>,
+    /// Monorepo: add to the root's package.json from anywhere.
+    workspace_root: bool,
 }
 
 impl Default for AddOptions {
@@ -1514,11 +1615,123 @@ impl Default for AddOptions {
             adapter: false,
             dry_run: false,
             max_risk: RiskLevel::Low,
+            filter: Vec::new(),
+            workspace_root: false,
         }
     }
 }
 
+/// Where a dependency change in a monorepo goes.
+enum WorkspaceScope {
+    /// `--workspace-root`: the root's own package.json.
+    Root(Workspace),
+    /// `--filter`, or the member the current directory is in.
+    Members(Workspace, Vec<workspace_deps::Target>),
+}
+
+/// Is this `add` / `remove` aimed at workspace packages? `None` keeps the
+/// single-project behavior (outside a monorepo, or at its root).
+fn workspace_scope(filter: &[String], workspace_root: bool) -> Result<Option<WorkspaceScope>> {
+    let cwd = std::env::current_dir()?;
+    let explicit = !filter.is_empty() || workspace_root;
+    let ws = match Workspace::find(&cwd) {
+        Ok(Some(ws)) => ws,
+        Ok(None) if explicit => {
+            return Err(anyhow!(
+                "--filter and --workspace-root need a monorepo: no workspaces in package.json, pnpm-workspace.yaml or deno.json"
+            ))
+        }
+        Ok(None) => return Ok(None),
+        // A broken manifest in some parent directory must not break a
+        // plain `fnpm add` in a project that is not a member.
+        Err(e) if explicit => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    if workspace_root {
+        return Ok(Some(WorkspaceScope::Root(ws)));
+    }
+    Ok(workspace_deps::targets(&ws, filter, &cwd)?.map(|t| WorkspaceScope::Members(ws, t)))
+}
+
+/// The config a workspace change uses: the root's `.fnpm/config.json`, else
+/// the current directory's, else the defaults with the workspace's package
+/// manager. Later config reads (inside the package manager calls, which run
+/// from the member's directory) are pointed at the same file.
+fn workspace_config(ws: &Workspace) -> Config {
+    let found = [ws.root.clone(), std::env::current_dir().unwrap_or_default()]
+        .into_iter()
+        .find_map(|dir| Config::load_from(&dir).ok().map(|c| (c, dir)));
+    match found {
+        Some((config, dir)) if !config.get_package_manager().is_empty() => {
+            config::set_project_dir(Some(dir));
+            config
+        }
+        _ => {
+            let config = Config::new(task_runner::detect_manager(ws));
+            config::set_project_dir(Some(ws.root.clone()));
+            config
+        }
+    }
+}
+
+/// pnpm refuses to change the root's package.json without `-w`; the user
+/// asked for exactly that (`--workspace-root`, or a filter that selects the
+/// root), so pass it on as pnpm's own setting.
+fn allow_root_changes() {
+    std::env::set_var("npm_config_ignore_workspace_root_check", "true");
+}
+
+/// Make `dir` the current directory for the package manager calls that
+/// follow, as a plain path: on Windows a canonical `\\?\C:\...` path would
+/// reach npm as its working directory, which does not match the workspace
+/// paths it resolves.
+fn enter_dir(dir: &Path) -> Result<()> {
+    std::env::set_current_dir(workspace_deps::plain_path(dir))?;
+    Ok(())
+}
+
+/// Puts the process back in the directory it started in.
+struct CwdGuard(std::path::PathBuf);
+
+impl CwdGuard {
+    fn new() -> Result<Self> {
+        Ok(Self(std::env::current_dir()?))
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
 fn execute_add(packages: Vec<String>, opts: AddOptions) -> Result<()> {
+    if opts.global {
+        if !opts.filter.is_empty() || opts.workspace_root {
+            return Err(anyhow!(
+                "-g cannot be combined with --filter or --workspace-root"
+            ));
+        }
+    } else {
+        match workspace_scope(&opts.filter, opts.workspace_root)? {
+            Some(WorkspaceScope::Members(ws, targets)) => {
+                return execute_workspace_add(&ws, targets, packages, opts)
+            }
+            Some(WorkspaceScope::Root(ws)) => {
+                let _guard = CwdGuard::new()?;
+                enter_dir(&ws.root)?;
+                allow_root_changes();
+                return execute_add(
+                    packages,
+                    AddOptions {
+                        workspace_root: false,
+                        ..opts
+                    },
+                );
+            }
+            None => {}
+        }
+    }
     let config = Config::load()?;
     let interactive = output::is_interactive();
     let pm_name = config.get_package_manager().to_string();
@@ -1569,6 +1782,148 @@ fn execute_add(packages: Vec<String>, opts: AddOptions) -> Result<()> {
     }
 
     outcome.map(|_| ())
+}
+
+/// `fnpm add` aimed at workspace packages: registry packages are audited once,
+/// then added by the package manager from each member's directory;
+/// workspace packages are linked in the member's package.json.
+fn execute_workspace_add(
+    ws: &Workspace,
+    mut targets: Vec<workspace_deps::Target>,
+    packages: Vec<String>,
+    opts: AddOptions,
+) -> Result<()> {
+    let config = workspace_config(ws);
+    let result = workspace_add(ws, &config, &mut targets, &packages, &opts);
+    config::set_project_dir(None);
+    let (outcome, audits) = result;
+
+    if output::is_json() {
+        let (decision, reason) = decision_of(&outcome);
+        let ctx = ReportContext {
+            command: "add",
+            requested: &packages,
+            max_risk: opts.max_risk,
+            interactive: output::is_interactive(),
+            config: &config,
+            source_root: None,
+        };
+        let mut report = report::build_report(
+            &ctx,
+            audits.iter(),
+            decision,
+            reason,
+            output::take_warnings(),
+        );
+        report.targets = Some(targets);
+        report::print(&report);
+    }
+    outcome.map(|_| ())
+}
+
+fn workspace_add(
+    ws: &Workspace,
+    config: &Config,
+    targets: &mut [workspace_deps::Target],
+    packages: &[String],
+    opts: &AddOptions,
+) -> (Result<Decision>, Vec<PackageAudit>) {
+    let mut audits = Vec::new();
+    let outcome = (|| -> Result<Decision> {
+        let interactive = output::is_interactive();
+        let manager = config.get_package_manager().to_string();
+        let (registry, linked) = workspace_deps::split_requested(ws, packages);
+        for t in targets.iter() {
+            if linked.iter().any(|(name, _)| *name == t.name) {
+                return Err(anyhow!("{} cannot depend on itself", t.name));
+            }
+        }
+        let links = if linked.is_empty() {
+            Vec::new()
+        } else {
+            let range =
+                workspace_deps::link_range(&manager, manager == "yarn" && is_yarn_classic())?;
+            linked
+                .iter()
+                .map(|(name, spec)| {
+                    Ok((
+                        name.clone(),
+                        workspace_deps::link_spec(spec.as_deref(), range)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        if opts.no_audit {
+            output::warn("security audit skipped (--no-audit): nothing was scanned");
+        }
+        package_manager::check_requested_specifiers(config, &registry)?;
+        if !registry.is_empty() && !opts.no_audit && config.is_security_audit_enabled() {
+            let sandbox_args =
+                package_manager::release_age_args(config, &manager, &manager).unwrap_or_default();
+            let scanner =
+                SecurityScanner::new(manager.clone())?.with_sandbox_install_args(sandbox_args);
+            audit_before_install(config, &registry, opts, interactive, &scanner, &mut audits)?;
+        }
+
+        let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+        if opts.dry_run {
+            say!(
+                "{} --dry-run: nothing was installed (would add {} to {})",
+                "ℹ️ ".cyan(),
+                packages.join(" "),
+                names.join(", ")
+            );
+            return Ok(Decision::Audited);
+        }
+
+        let pm = create_package_manager(&manager, Some(config.global_cache_path.clone()))?;
+        let section = if opts.dev {
+            "devDependencies"
+        } else {
+            "dependencies"
+        };
+        let _guard = CwdGuard::new()?;
+        for t in targets.iter_mut() {
+            if !links.is_empty() {
+                t.linked = workspace_deps::write_dependencies(
+                    &t.dir.join("package.json"),
+                    section,
+                    &links,
+                )?;
+                if !t.linked.is_empty() {
+                    say!(
+                        "{} {} → {} ({})",
+                        "fnpm: linked".cyan().bold(),
+                        t.name.bright_white(),
+                        t.linked.join(", "),
+                        section
+                    );
+                }
+            }
+            if !registry.is_empty() {
+                say!(
+                    "{} {} to {} ({})",
+                    "fnpm: adding".cyan().bold(),
+                    registry.join(" "),
+                    t.name.bright_white(),
+                    t.path
+                );
+                if t.path == "." {
+                    allow_root_changes();
+                }
+                enter_dir(&t.dir)?;
+                pm.add(registry.clone(), opts.dev, false)?;
+            }
+        }
+        enter_dir(&ws.root)?;
+        if registry.is_empty() && targets.iter().any(|t| !t.linked.is_empty()) {
+            pm.install(None)?;
+        }
+        sync_target_lockfile(config)?;
+        Ok(Decision::Installed)
+    })();
+    (outcome, audits)
 }
 
 /// Map a command outcome to the report's decision and reason.
@@ -2105,7 +2460,22 @@ fn run_ai_review(
     }
 }
 
-fn execute_remove(packages: Vec<String>) -> Result<()> {
+fn execute_remove(packages: Vec<String>, filter: Vec<String>, workspace_root: bool) -> Result<()> {
+    match workspace_scope(&filter, workspace_root)? {
+        Some(WorkspaceScope::Members(ws, targets)) => {
+            let config = workspace_config(&ws);
+            let result = workspace_remove(&ws, &config, &targets, &packages);
+            config::set_project_dir(None);
+            return result;
+        }
+        Some(WorkspaceScope::Root(ws)) => {
+            let _guard = CwdGuard::new()?;
+            enter_dir(&ws.root)?;
+            allow_root_changes();
+            return execute_remove(packages, Vec::new(), false);
+        }
+        None => {}
+    }
     let config = Config::load()?;
     let pm = create_package_manager(
         config.get_package_manager(),
@@ -2120,6 +2490,360 @@ fn execute_remove(packages: Vec<String>) -> Result<()> {
     }
 
     result
+}
+
+/// `fnpm remove` in workspace packages: from each target that declares the
+/// packages, run by the package manager from the member's directory.
+fn workspace_remove(
+    ws: &Workspace,
+    config: &Config,
+    targets: &[workspace_deps::Target],
+    packages: &[String],
+) -> Result<()> {
+    let names: Vec<String> = packages
+        .iter()
+        .map(|p| workspace_deps::split_spec(p).0)
+        .collect();
+    let declared = |t: &workspace_deps::Target| -> Vec<String> {
+        let manifest = fs::read_to_string(t.dir.join("package.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        names
+            .iter()
+            .filter(|name| {
+                [
+                    "dependencies",
+                    "devDependencies",
+                    "optionalDependencies",
+                    "peerDependencies",
+                ]
+                .iter()
+                .any(|section| {
+                    manifest
+                        .as_ref()
+                        .and_then(|m| m.get(*section))
+                        .and_then(|s| s.get(name.as_str()))
+                        .is_some()
+                })
+            })
+            .cloned()
+            .collect()
+    };
+    let plan: Vec<(&workspace_deps::Target, Vec<String>)> = targets
+        .iter()
+        .map(|t| (t, declared(t)))
+        .filter(|(_, found)| !found.is_empty())
+        .collect();
+    if plan.is_empty() {
+        return Err(anyhow!(
+            "no selected workspace package depends on {}",
+            names.join(", ")
+        ));
+    }
+    let pm = create_package_manager(
+        config.get_package_manager(),
+        Some(config.global_cache_path.clone()),
+    )?;
+    let _guard = CwdGuard::new()?;
+    for (t, found) in plan {
+        say!(
+            "{} {} from {} ({})",
+            "fnpm: removing".cyan().bold(),
+            found.join(" "),
+            t.name.bright_white(),
+            t.path
+        );
+        if t.path == "." {
+            allow_root_changes();
+        }
+        enter_dir(&t.dir)?;
+        pm.remove(found)?;
+    }
+    enter_dir(&ws.root)?;
+    sync_target_lockfile(config)
+}
+
+/// Arguments of `fnpm new`.
+struct NewArgs {
+    dir: String,
+    from: Option<String>,
+    name: Option<String>,
+    with: Vec<String>,
+    no_install: bool,
+    dry_run: bool,
+    args: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct NewReport {
+    schema: &'static str,
+    command: &'static str,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    name: String,
+    path: String,
+    /// The scaffolder package that ran (`create-vite`), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scaffolder: Option<String>,
+    linked: Vec<String>,
+    /// Lockfiles and node_modules the scaffolder left in the package
+    /// (the workspace root owns them), removed.
+    removed: Vec<String>,
+    installed: bool,
+    dry_run: bool,
+    warnings: Vec<String>,
+    next_steps: Vec<String>,
+}
+
+/// `fnpm new <dir>`: add a package to the monorepo, empty or from a
+/// `create-*` scaffolder (audited first), named and linked like its
+/// siblings, then installed through the supply-chain gate.
+fn execute_new(args: NewArgs) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let ws = Workspace::find(&cwd)?.ok_or_else(|| {
+        anyhow!("fnpm new adds a package to a monorepo: no workspaces in package.json, pnpm-workspace.yaml or deno.json")
+    })?;
+    let rel = workspace_deps::relative_dir(&ws, &cwd, &args.dir)?;
+    let name = args
+        .name
+        .clone()
+        .unwrap_or_else(|| workspace_deps::default_name(&ws, &rel));
+    let mut report = NewReport {
+        schema: report::SCHEMA,
+        command: "new",
+        ok: false,
+        error: None,
+        name: name.clone(),
+        path: rel.clone(),
+        scaffolder: args.from.as_deref().map(workspace_deps::scaffolder_package),
+        linked: Vec::new(),
+        removed: Vec::new(),
+        installed: false,
+        dry_run: args.dry_run,
+        warnings: Vec::new(),
+        next_steps: Vec::new(),
+    };
+    let config = workspace_config(&ws);
+    let result = create_member(&ws, &config, &cwd, &args, &mut report);
+    config::set_project_dir(None);
+
+    report.ok = result.is_ok();
+    if let Err(e) = &result {
+        report.error = Some(format!("{e:#}"));
+    }
+    if output::is_json() {
+        report.warnings = output::take_warnings();
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => println!("{json}"),
+            Err(e) => eprintln!("fnpm: could not serialize report: {e}"),
+        }
+    } else if result.is_ok() {
+        for step in &report.next_steps {
+            say!("  {} {}", "→".cyan(), step);
+        }
+    }
+    result
+}
+
+fn create_member(
+    ws: &Workspace,
+    config: &Config,
+    cwd: &Path,
+    args: &NewArgs,
+    report: &mut NewReport,
+) -> Result<()> {
+    let rel = report.path.clone();
+    let name = report.name.clone();
+    let dir = ws.root.join(&rel);
+    let manager = config.get_package_manager().to_string();
+
+    // Everything that can be checked is checked before anything is written.
+    if !workspace_deps::is_free(&dir) {
+        return Err(anyhow!("{rel} already exists and is not empty"));
+    }
+    workspace_deps::validate_name(&name)?;
+    if let Some(existing) = ws.get(&name) {
+        return Err(anyhow!(
+            "{name} already exists in {}: choose another --name",
+            existing.path
+        ));
+    }
+    if !ws.covers(&rel) {
+        return Err(anyhow!(
+            "{rel} would not be a workspace package: no pattern in {} includes it ({}). Add one (e.g. \"{}/*\") or create it under a covered directory",
+            ws.source.file_name(),
+            ws.patterns.join(", "),
+            rel.rsplit_once('/').map(|(parent, _)| parent).unwrap_or(rel.as_str())
+        ));
+    }
+    let links = if args.with.is_empty() {
+        Vec::new()
+    } else {
+        let range = workspace_deps::link_range(&manager, manager == "yarn" && is_yarn_classic())?;
+        args.with
+            .iter()
+            .map(|raw| {
+                let (dep, spec) = workspace_deps::split_spec(raw);
+                if ws.get(&dep).is_none() {
+                    return Err(anyhow!("--with {dep}: not a workspace package"));
+                }
+                Ok((dep, workspace_deps::link_spec(spec.as_deref(), range)?))
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let scaffold = report.scaffolder.clone().map(|pkg| {
+        let mut full = vec!["dlx".to_string(), pkg.clone(), args.dir.clone()];
+        full.extend(args.args.iter().cloned());
+        let (tool, mut tool_args) = if manager == "deno" {
+            // Like `deno init --npm <x>`: an npm package with the permissions
+            // a scaffolder needs to write the new directory.
+            let mut run = vec!["run".to_string(), "-A".to_string(), format!("npm:{pkg}")];
+            run.extend(full.into_iter().skip(2));
+            ("deno".to_string(), run)
+        } else {
+            exec_intercept::resolve_dlx(&manager, &full, manager == "yarn" && is_yarn_classic())
+        };
+        if tool == "npx" {
+            // Audited just before it runs: npx need not ask again.
+            tool_args.insert(0, "--yes".to_string());
+        }
+        (pkg, tool, tool_args)
+    });
+
+    if args.dry_run {
+        let how = match &scaffold {
+            Some((_, tool, tool_args)) => format!("run `{tool} {}`", tool_args.join(" ")),
+            None => "write a package.json".to_string(),
+        };
+        say!(
+            "{} --dry-run: would {how} in {rel} as {name}{}{}",
+            "ℹ️ ".cyan(),
+            if links.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", linked to {}",
+                    links
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            },
+            if args.no_install {
+                ""
+            } else {
+                ", then install"
+            }
+        );
+        return Ok(());
+    }
+
+    match &scaffold {
+        Some((pkg, tool, tool_args)) => {
+            say!(
+                "{} {} for {}",
+                "fnpm: scaffolding with".cyan().bold(),
+                pkg.bright_white(),
+                rel
+            );
+            match exec_intercept::plan(tool, tool_args) {
+                Some(plan) => {
+                    let audit_manager = exec_intercept::audit_manager(tool, &manager);
+                    let shown = format!("fnpm new {} --from {}", args.dir, pkg);
+                    audit_exec_plan(config, &audit_manager, &plan, &shown)?;
+                }
+                None => output::warn(format!(
+                    "could not tell what {tool} will fetch; it was not audited"
+                )),
+            }
+            let binary = exec_intercept::find_real_binary(tool)
+                .unwrap_or_else(|_| std::path::PathBuf::from(tool));
+            let status = Command::new(binary)
+                .args(tool_args)
+                .current_dir(cwd)
+                .stdout(output::child_stdout())
+                .env_remove("FNPM_BYPASS_CLI")
+                .status()
+                .map_err(|e| anyhow!("cannot run {tool}: {e}"))?;
+            if !status.success() {
+                return Err(anyhow!("{pkg} failed ({status})"));
+            }
+            if !dir.join("package.json").is_file() {
+                return Err(anyhow!(
+                    "{pkg} did not create {rel}/package.json; pass its own arguments after --"
+                ));
+            }
+            for leftover in workspace_deps::MEMBER_LEFTOVERS {
+                let path = dir.join(leftover);
+                let removed = if path.is_dir() {
+                    fs::remove_dir_all(&path).is_ok()
+                } else {
+                    path.is_file() && fs::remove_file(&path).is_ok()
+                };
+                if removed {
+                    report.removed.push(leftover.to_string());
+                }
+            }
+            if !report.removed.is_empty() {
+                say!(
+                    "{} {} from {} (the workspace root installs)",
+                    "fnpm: removed".cyan().bold(),
+                    report.removed.join(", "),
+                    rel
+                );
+            }
+            workspace_deps::write_name(&dir.join("package.json"), &name)?;
+        }
+        None => {
+            fs::create_dir_all(&dir)?;
+            let manifest = serde_json::json!({
+                "name": name,
+                "version": "0.0.0",
+                "private": true,
+            });
+            fs::write(
+                dir.join("package.json"),
+                format!("{}\n", serde_json::to_string_pretty(&manifest)?),
+            )?;
+        }
+    }
+    say!(
+        "{} {} in {}",
+        "fnpm: created".green().bold(),
+        name.bright_white(),
+        rel
+    );
+
+    if !links.is_empty() {
+        report.linked =
+            workspace_deps::write_dependencies(&dir.join("package.json"), "dependencies", &links)?;
+        say!(
+            "{} {} → {}",
+            "fnpm: linked".cyan().bold(),
+            name.bright_white(),
+            report.linked.join(", ")
+        );
+    }
+
+    if args.no_install {
+        report
+            .next_steps
+            .push("Run `fnpm install` at the workspace root to link the new package.".to_string());
+    } else {
+        let _guard = CwdGuard::new()?;
+        enter_dir(&ws.root)?;
+        let pm = create_package_manager(&manager, Some(config.global_cache_path.clone()))?;
+        pm.install(None)?;
+        sync_target_lockfile(config)?;
+        report.installed = true;
+    }
+    report.next_steps.push(format!(
+        "fnpm graph --filter {name}... shows it and what it depends on"
+    ));
+    Ok(())
 }
 
 fn execute_cache() -> Result<()> {
@@ -2406,13 +3130,37 @@ fn show_hook_status(config: &Config) -> Result<()> {
 
 /// Parse `add` arguments received from a shell hook (`npm install -D foo`).
 /// Flags are dropped from the package list, including the value that
-/// follows `--save-report`.
-fn parse_bypass_add_args(args: &[String]) -> (Vec<String>, AddOptions) {
+/// follows `--save-report`. Workspace flags keep their meaning for
+/// `manager`: `--filter web` (pnpm, bun), `-w web` / `--workspace web`
+/// (npm), `-w` / `--workspace-root` (pnpm), so `web` is never mistaken for
+/// a package to install.
+fn parse_bypass_add_args(args: &[String], manager: &str) -> (Vec<String>, AddOptions) {
     let mut opts = AddOptions::default();
     let mut packages = Vec::new();
     let mut iter = args.iter();
+    let npm_workspace = |value: &str| -> String {
+        // npm takes a workspace name or directory.
+        if !value.starts_with('@') && (value.contains('/') || value.starts_with('.')) {
+            format!("./{}", value.trim_start_matches("./"))
+        } else {
+            value.to_string()
+        }
+    };
     while let Some(arg) = iter.next() {
+        if let Some(value) = arg.strip_prefix("--filter=") {
+            opts.filter.push(value.to_string());
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--workspace=") {
+            opts.filter.push(npm_workspace(value));
+            continue;
+        }
         match arg.as_str() {
+            "--filter" | "-F" => opts.filter.extend(iter.next().cloned()),
+            "-w" | "--workspace" if manager == "npm" => {
+                opts.filter.extend(iter.next().map(|v| npm_workspace(v)))
+            }
+            "-w" | "--workspace-root" => opts.workspace_root = true,
             "-D" | "--save-dev" => opts.dev = true,
             "-g" | "--global" => opts.global = true,
             "--no-audit" => opts.no_audit = true,
@@ -2568,7 +3316,23 @@ fn execute_bypass_mode() -> Result<()> {
         return execute_intercept(&args[2..]);
     }
 
-    let config = Config::load()?;
+    // Inside a workspace member, the hooks use the root's setup.
+    let config = match Config::load() {
+        Ok(config) => config,
+        Err(e) => {
+            let root = std::env::current_dir()
+                .ok()
+                .and_then(|cwd| Workspace::find(&cwd).ok().flatten())
+                .map(|ws| ws.root);
+            match root.and_then(|root| Config::load_from(&root).ok().map(|c| (c, root))) {
+                Some((config, root)) => {
+                    config::set_project_dir(Some(root));
+                    config
+                }
+                None => return Err(e),
+            }
+        }
+    };
     let pm = create_package_manager(
         config.get_package_manager(),
         Some(config.global_cache_path.clone()),
@@ -2583,7 +3347,8 @@ fn execute_bypass_mode() -> Result<()> {
             if args.len() < 3 {
                 return Err(anyhow!("Package name required for add command"));
             }
-            let (clean_packages, opts) = parse_bypass_add_args(&args[2..]);
+            let (clean_packages, opts) =
+                parse_bypass_add_args(&args[2..], config.get_package_manager());
             execute_add(clean_packages, opts)
         }
         "remove" => {
@@ -3249,16 +4014,19 @@ mod agent_mode_tests {
 
     #[test]
     fn bypass_add_args_drop_flags_and_their_values() {
-        let (packages, opts) = parse_bypass_add_args(&args(&[
-            "-D",
-            "lodash",
-            "--save-report",
-            "report.json",
-            "--max-risk",
-            "high",
-            "@scope/pkg@1.0.0",
-            "--whatever",
-        ]));
+        let (packages, opts) = parse_bypass_add_args(
+            &args(&[
+                "-D",
+                "lodash",
+                "--save-report",
+                "report.json",
+                "--max-risk",
+                "high",
+                "@scope/pkg@1.0.0",
+                "--whatever",
+            ]),
+            "pnpm",
+        );
         // The report file name used to be treated as a package to install.
         assert_eq!(packages, vec!["lodash", "@scope/pkg@1.0.0"]);
         assert!(opts.dev);
@@ -3268,9 +4036,38 @@ mod agent_mode_tests {
 
     #[test]
     fn bypass_add_args_default_policy_is_low() {
-        let (_, opts) = parse_bypass_add_args(&args(&["left-pad"]));
+        let (_, opts) = parse_bypass_add_args(&args(&["left-pad"]), "npm");
         assert_eq!(opts.max_risk, RiskLevel::Low);
         assert!(!opts.dry_run && !opts.no_audit);
+    }
+
+    #[test]
+    fn bypass_add_args_keep_workspace_targets_out_of_the_packages() {
+        // `pnpm add zod --filter web` must never install a package named `web`.
+        let (packages, opts) =
+            parse_bypass_add_args(&args(&["zod", "--filter", "web", "-F=x"]), "pnpm");
+        assert_eq!(packages, vec!["zod"]);
+        assert_eq!(opts.filter, vec!["web"]);
+        let (packages, opts) = parse_bypass_add_args(&args(&["--filter=./apps/*", "zod"]), "pnpm");
+        assert_eq!(packages, vec!["zod"]);
+        assert_eq!(opts.filter, vec!["./apps/*"]);
+        let (packages, opts) = parse_bypass_add_args(&args(&["-w", "zod"]), "pnpm");
+        assert_eq!(packages, vec!["zod"]);
+        assert!(opts.workspace_root && opts.filter.is_empty());
+        let (packages, opts) = parse_bypass_add_args(
+            &args(&[
+                "-w",
+                "web",
+                "lodash",
+                "--workspace=packages/ui",
+                "--workspace",
+                "@acme/ui",
+            ]),
+            "npm",
+        );
+        assert_eq!(packages, vec!["lodash"]);
+        assert_eq!(opts.filter, vec!["web", "./packages/ui", "@acme/ui"]);
+        assert!(!opts.workspace_root);
     }
 
     #[test]

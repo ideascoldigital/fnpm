@@ -49,6 +49,9 @@ pub struct CommandReport {
     /// package reaches and which of those block.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Vec<crate::workspace_audit::MemberReport>>,
+    /// `fnpm add` in a monorepo: the workspace packages it changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<crate::workspace_deps::Target>>,
     pub warnings: Vec<String>,
     pub next_steps: Vec<String>,
 }
@@ -230,6 +233,7 @@ pub fn build_report<'a>(
         packages,
         summary,
         workspace: None,
+        targets: None,
         warnings,
         next_steps,
     }

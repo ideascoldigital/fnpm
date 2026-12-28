@@ -2,6 +2,26 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+/// Directory whose `.fnpm/config.json` `Config::load` and `Config::save` use:
+/// the current directory, unless a workspace command points it at the
+/// workspace root while the package manager runs inside a member package.
+static PROJECT_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Read and write `.fnpm/config.json` in `dir` instead of the current
+/// directory (`None` restores the current directory).
+pub fn set_project_dir(dir: Option<PathBuf>) {
+    *PROJECT_DIR.write().unwrap_or_else(|e| e.into_inner()) = dir;
+}
+
+fn project_dir() -> PathBuf {
+    PROJECT_DIR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."))
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
@@ -198,7 +218,7 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        Self::load_from(Path::new("."))
+        Self::load_from(&project_dir())
     }
 
     /// Load `.fnpm/config.json` from `dir` instead of the current directory
@@ -215,7 +235,7 @@ impl Config {
     }
 
     fn get_config_path() -> Result<PathBuf> {
-        let mut path = PathBuf::from(".");
+        let mut path = project_dir();
         path.push(".fnpm");
         path.push("config.json");
         Ok(path)

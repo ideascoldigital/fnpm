@@ -32,7 +32,7 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 | `src/output.rs` | `--json` / `--yes` modes, `say!` macro, `Blocked` error and exit codes |
 | `src/report.rs` | `fnpm/v1` JSON report and the `--max-risk` policy |
 | `src/release_age.rs` | `minimum_release_age`: native PM flags + npm range resolution |
-| `src/mcp.rs` | `fnpm mcp`: stdio MCP server; tools run `fnpm … --json --yes` as child processes (incl. `workspace_graph` / `run_script` for monorepos) |
+| `src/mcp.rs` | `fnpm mcp`: stdio MCP server; tools run `fnpm … --json --yes` as child processes (incl. `workspace_graph` / `run_script` / `create_package` for monorepos) |
 | `src/agent_hook.rs` | `fnpm hook claude-code` (hidden): Claude Code PreToolUse hook; shell-command classifier that denies direct PM installs |
 | `plugins/fnpm/` | Claude Code plugin (MCP server, `fnpm` skill, hook); marketplace in `.claude-plugin/marketplace.json` |
 | `src/security.rs` | Security scanner: install scripts, source code analysis, behavioral chains |
@@ -45,6 +45,7 @@ Always run `make fmt`, `make clippy`, and `make test` before finishing any task.
 | `src/task_cache.rs` | `--cache`: SHA-256 task keys (package files via git, deps' hashes, root files, env), outputs = files the task wrote (snapshot diff), entries outside the repo |
 | `src/remote_cache.rs` | Remote cache client (Turborepo API, env-only config incl. `TURBO_*` fallback); never fails a run. Artifact format (DEFLATE via `flate2`, verified before inflating, bounded) + SHA-256/HMAC trailer live in `task_cache.rs` (`pack`/`unpack`) |
 | `src/task_pipeline.rs` | Task dependencies across scripts: `--with-deps` plus `dependsOn` read (never written) from `turbo.json` / `nx.json` / `project.json` / `package.json` `nx` (JSONC tolerated) |
+| `src/workspace_deps.rs` | `fnpm add/remove` aimed at workspace members (`--filter`, cwd member, `-w`): registry packages via the PM from the member's dir, workspace packages linked in package.json (order/indent kept); `fnpm new` helpers (scaffolder naming, scope, coverage) |
 | `src/workspace_audit.rs` | `fnpm scan -r/--filter/--affected`: each member's dependencies resolved Node-style from its own dir (hoisted, nested, pnpm store), workspace packages skipped, one audit per installed copy |
 | `src/task_runner.rs` | Runs a script over workspace packages in topological order with bounded concurrency |
 | `src/workspace_cli.rs` | `fnpm run -r/--filter` and `fnpm graph` commands (human + `fnpm/v1` JSON) |
@@ -94,7 +95,7 @@ cargo test --test integration_tests      # CLI integration tests
 cargo test --test agent_mode_tests       # --json / --yes / exit codes / fnpm allow
 cargo test --test mcp_tests              # fnpm mcp over stdio
 cargo test --test agent_hook_tests       # fnpm hook claude-code stdin/stdout contract
-cargo test --test workspace_tests        # fnpm graph / fnpm run -r / --affected / --cache (+ in-process remote server) on a real npm workspace + git
+cargo test --test workspace_tests        # fnpm graph / fnpm run -r / --affected / --cache (+ in-process remote server) / add --filter / new on a real npm workspace + git
 cargo test --all-features                # Everything
 ```
 

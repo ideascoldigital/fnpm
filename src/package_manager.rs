@@ -265,6 +265,16 @@ pub fn run_allowed_builds(manager: &str, allow_builds: &[String]) -> Result<()> 
     Ok(())
 }
 
+/// The program name to start a Node tool installed as a shim (`npm`, `npx`):
+/// `npm.cmd` on Windows, where `Command` does not find the bare name.
+pub fn node_tool(tool: &str) -> String {
+    if cfg!(windows) {
+        format!("{tool}.cmd")
+    } else {
+        tool.to_string()
+    }
+}
+
 /// Build the `npm` command used to refresh `package-lock.json` without
 /// installing dependencies. `--ignore-scripts` blocks lifecycle scripts
 /// (incl. `prepare` for git deps), and `FNPM_HOOK_ACTIVE=1` prevents the
@@ -273,7 +283,7 @@ pub fn run_allowed_builds(manager: &str, allow_builds: &[String]) -> Result<()> 
 /// `extra_args` carries the release-age cutoff (`--before=...`) so a lockfile
 /// refresh cannot resolve versions the real install would have refused.
 pub fn build_lockfile_update_command(extra_args: &[String]) -> Command {
-    let mut cmd = Command::new("npm");
+    let mut cmd = Command::new(node_tool("npm"));
     cmd.args(["install", "--package-lock-only", "--ignore-scripts"])
         .args(extra_args)
         .env("FNPM_HOOK_ACTIVE", "1");
@@ -335,7 +345,7 @@ mod tests {
     #[test]
     fn test_build_lockfile_update_command_program_is_npm() {
         let cmd = build_lockfile_update_command(&[]);
-        assert_eq!(cmd.get_program(), OsStr::new("npm"));
+        assert_eq!(cmd.get_program(), OsStr::new(&node_tool("npm")));
     }
 
     #[test]

@@ -4,6 +4,9 @@ fnpm runs a script across the packages of a monorepo in dependency order,
 with nothing added to the repository: no devDependency, no config file, no
 generated code. It reads the workspace layout the repository already declares
 and runs each package's own scripts with the project's own package manager.
+It also changes the workspace when asked to: dependencies of one package
+(`fnpm add --filter`) and new packages (`fnpm new`), written the way the
+package manager writes them.
 Upgrading is replacing the fnpm binary; removing fnpm leaves the repository
 working exactly as before (`pnpm -r run build` still does the same job).
 
@@ -17,6 +20,9 @@ fnpm run test --affected         # only what changed since main, and what depend
 fnpm run build -r --cache        # restore unchanged packages from the local cache
 fnpm run test --filter web --with-deps build   # build web's dependencies, then test web
 fnpm scan -r --max-risk medium   # audit what every package depends on, as installed
+fnpm add zod --filter web        # audited, then added to web's package.json
+fnpm add @acme/ui --filter web   # a workspace package: linked (workspace:*), never fetched
+fnpm new apps/admin --from vite --with @acme/ui   # a new package, scaffolded and linked
 ```
 
 None of these need `fnpm setup`.
@@ -371,10 +377,101 @@ installed packages it reaches, `blocking` those above `--max-risk` (default
 missing from `node_modules` (also a warning: run `fnpm install` first). As with
 `fnpm scan`, the run exits `2` only when `--max-risk` is given explicitly.
 
+## Changing the workspace: `fnpm add` / `remove` in a package, `fnpm new`
+
+### Dependencies of one package
+
+In a monorepo, a dependency belongs to the package that uses it. `fnpm add`
+and `fnpm remove` aim at workspace packages the same way pnpm does:
+
+```bash
+cd apps/web && fnpm add zod           # the member you are in
+fnpm add zod --filter web             # from anywhere (pnpm selectors, repeatable)
+fnpm add -D vitest --filter "./packages/*"
+fnpm add @acme/ui --filter web        # link a workspace package
+fnpm add typescript -D -w             # the root's own package.json (--workspace-root)
+fnpm remove zod --filter web
+```
+
+- **Registry packages** are audited once, exactly like a plain `fnpm add`
+  (same policy, `--dry-run`, `--max-risk`, exit `2` when blocked), then the
+  package manager adds them **from the member's directory**: `npm install`,
+  `pnpm add`, `yarn add`, `bun add` run there and update that member's
+  `package.json` and the root lockfile, as they would by hand. Lifecycle
+  scripts stay blocked and `minimum_release_age` applies.
+- **Workspace packages** are never resolved by the package manager, which
+  could fetch a registry package with the same name (dependency confusion).
+  fnpm writes the link into the member's `package.json` (`workspace:*` for
+  pnpm, bun and Yarn Berry; `*` for npm and Yarn 1, which link a workspace
+  package whose version satisfies it), keeping the file's key order and
+  indentation, then installs. A version range for a workspace package is
+  an error; `workspace:^` and the like are kept as given.
+- Without `--filter`, the target is the member the current directory is in;
+  at the root, the root itself (pnpm then asks for `-w`, as it does by hand).
+- `remove` runs in each selected member that declares the package, and fails
+  when none does.
+- Config (`.fnpm/config.json`: exceptions, `allow_builds`, release age) comes
+  from the workspace root, or the defaults: members need no setup of their own.
+- The shell hooks understand the same targets: `pnpm add zod --filter web`,
+  `npm i zod -w web` and `pnpm add -w zod` go to the right package instead of
+  reading `web` as a package to install.
+
+`fnpm add --json` reports the changed members in `targets`:
+
+```json
+"targets": [ { "name": "web", "path": "apps/web", "linked": ["@acme/ui"] } ]
+```
+
+### New packages: `fnpm new`
+
+```bash
+fnpm new packages/utils                         # package.json: name, version 0.0.0, private
+fnpm new apps/admin --from vite -- --template react-ts
+fnpm new apps/site --from astro --with @acme/ui,@acme/utils --name @acme/site
+fnpm new apps/admin --from next-app --dry-run   # the plan, nothing created
+```
+
+1. **Checks first, writes nothing until they pass:** the directory is new
+   (or empty) and inside the root, a workspace pattern includes it (otherwise
+   the error names the file and the pattern to add, e.g. `"services/*"`), the
+   name is valid and free, and every `--with` package exists.
+2. **Scaffolds**, with `--from`: `npm init`'s naming (`vite` runs
+   `create-vite`, `@scope/app` runs `@scope/create-app`, a version can be
+   pinned: `vite@6`), run by the package manager's executor (`npx`,
+   `pnpm dlx`, `yarn dlx`, `bunx`, `deno run -A npm:`) with the directory and
+   the arguments after `--`. The scaffolder is **audited before it runs**,
+   like `fnpm dlx`: above the policy it is blocked and nothing is downloaded
+   (review it, then `fnpm allow`). Without `--from`, fnpm writes a minimal
+   `package.json`.
+3. **Fits it into the workspace:** sets the name (default: the directory
+   name, under the scope more than half of the members share: `@acme/admin`),
+   removes the lockfile and `node_modules` a scaffolder may have created
+   inside it (the root owns them), and links the `--with` packages.
+4. **Installs** at the root through the supply-chain gate, unless
+   `--no-install`.
+
+The result is plain code that does not depend on fnpm: there is nothing to
+migrate later. `fnpm new --json` prints `{ name, path, scaffolder, linked,
+removed, installed, dry_run, next_steps }`.
+
+### Directories the workspace does not include
+
+A package someone created without updating the workspace file is silently
+not a member: `fnpm graph` points them out (`unlisted` in its JSON), found
+with git, so ignored directories and `node_modules` never count, and
+directories inside a member (fixtures, templates) are left out:
+
+```text
+Not in the workspace: this directory has a package.json but no pattern in pnpm-workspace.yaml includes it (apps/*, packages/*), so it is not a workspace package: services/api
+```
+
 ## MCP
 
 `fnpm mcp` exposes the same commands to agents ([MCP.md](MCP.md)):
 `scan_installed` takes `recursive`, `filter` and `affected` too (`fnpm scan -r`).
+`add_package` takes `filter` and `workspace_root` (`fnpm add --filter`), and
+`create_package` is `fnpm new` (`dir`, `from`, `name`, `with`,
+`scaffolder_args`, `no_install`, `dry_run`).
 `workspace_graph` is `fnpm graph`, `run_script` is `fnpm run <script> -r`
 (or `--filter` / `--affected` when given), both with `filter`, `affected`,
 `base` and `head`; `run_script` adds `dry_run`, `cache`, `with_deps`, `only`,
@@ -409,7 +506,9 @@ missing from `node_modules` (also a warning: run `fnpm install` first). As with
 ```
 
 `order` is empty when the graph has a cycle (named in `warnings`). `source` is
-`pnpm-workspace`, `package-json` or `deno-json`.
+`pnpm-workspace`, `package-json` or `deno-json`. Without `--filter` or
+`--affected`, `unlisted` lists directories with a `package.json` that no
+workspace pattern includes (omitted when there are none).
 
 `fnpm run build -r --json` (scripts' output goes to stderr, prefixed):
 
@@ -484,9 +583,11 @@ Tasks are listed in the order they were planned (dependencies first).
 These keep monorepo support upgradable; new features follow them too:
 
 - **Read, never write.** fnpm does not add files to the repository to make the
-  graph or the runner work. Anything configurable later (cache inputs and
-  outputs) will be optional data in `.fnpm/config.json` or the root
-  `package.json`, versioned and tolerant of unknown keys.
+  graph, the runner or the cache work. Anything configurable later (cache
+  inputs and outputs) will be optional data in `.fnpm/config.json` or the root
+  `package.json`, versioned and tolerant of unknown keys. The only writes are
+  the changes a command was asked for (`fnpm add`, `fnpm remove`, `fnpm new`),
+  in the format the package manager would write them.
 - **Scripts stay the source of truth.** fnpm runs `<pm> run <script>`; there
   are no executors or plugins, so the repository never depends on fnpm.
   Other tools' files (`turbo.json`, `nx.json`) are read for what they say
@@ -502,6 +603,7 @@ These keep monorepo support upgradable; new features follow them too:
 4. ~~Remote cache over HTTP (Turborepo API, signed artifacts)~~
 5. ~~Task dependencies across scripts (`--with-deps`, `turbo.json` / `nx.json` `dependsOn`)~~
 6. ~~Supply-chain audit per workspace package (`fnpm scan -r` / `--filter` / `--affected`)~~
+7. ~~Changing the workspace (`fnpm add/remove --filter`, `fnpm new`, unlisted directories)~~
 
 ## Known limits
 
@@ -524,3 +626,10 @@ These keep monorepo support upgradable; new features follow them too:
   each package declares.
 - An edge is created by name; a range the workspace version does not satisfy
   (which the package manager would install from the registry) still counts.
+- `fnpm new` does not edit `pnpm-workspace.yaml` or `workspaces`: when no
+  pattern covers the directory, it says which one to add and stops.
+- Scaffolders run unattended in JSON / `--yes` mode (stdin closed): pass the
+  arguments that make them non-interactive after `--`. A scaffolder that
+  initializes its own git repository inside the new package is not undone.
+- Linking a workspace package is not supported for deno (import members by
+  name).
