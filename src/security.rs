@@ -334,7 +334,7 @@ impl SecurityScanner {
     }
 
     /// Audit a package that is already installed in node_modules (no sandbox install)
-    fn audit_installed_package(
+    pub fn audit_installed_package(
         &self,
         package_name: &str,
         package_dir: &Path,

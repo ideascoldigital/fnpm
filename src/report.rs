@@ -45,6 +45,10 @@ pub struct CommandReport {
     pub requested: Vec<String>,
     pub packages: Vec<PackageReport>,
     pub summary: Summary,
+    /// `fnpm scan -r` / `--filter` / `--affected`: what each workspace
+    /// package reaches and which of those block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<Vec<crate::workspace_audit::MemberReport>>,
     pub warnings: Vec<String>,
     pub next_steps: Vec<String>,
 }
@@ -225,6 +229,7 @@ pub fn build_report<'a>(
         requested: ctx.requested.to_vec(),
         packages,
         summary,
+        workspace: None,
         warnings,
         next_steps,
     }

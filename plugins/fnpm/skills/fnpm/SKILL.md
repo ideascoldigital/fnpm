@@ -21,7 +21,7 @@ manager directly to install, add or update packages: no `npm install`,
    | `audit_package` | audit `packages` without installing |
    | `add_package` | audit, then install (`dev: true` for devDependencies) |
    | `install` | install package.json / lockfile through the supply-chain gate |
-   | `scan_installed` | audit what is already in node_modules |
+   | `scan_installed` | audit what is already in node_modules (`recursive: true` in a monorepo) |
    | `package_age` | publish age of a version vs `minimum_release_age` |
    | `list_allowed` | reviewed exceptions |
    | `allow_package` | record a reviewed exception (only with the user's OK, see below) |
@@ -37,6 +37,7 @@ manager directly to install, add or update packages: no `npm install`,
    fnpm add zod -D --json --yes            # audit + install (-D dev, -g global)
    fnpm install --json --yes               # install from package.json/lockfile
    fnpm scan --json                        # audit node_modules (--prod-only, --depth 0-5)
+   fnpm scan -r --json                     # monorepo: every workspace package (--filter / --affected)
    fnpm remove zod                         # uninstall
    ```
 

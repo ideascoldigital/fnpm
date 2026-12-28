@@ -16,6 +16,7 @@ fnpm run build -r --dry-run      # print the plan, run nothing
 fnpm run test --affected         # only what changed since main, and what depends on it
 fnpm run build -r --cache        # restore unchanged packages from the local cache
 fnpm run test --filter web --with-deps build   # build web's dependencies, then test web
+fnpm scan -r --max-risk medium   # audit what every package depends on, as installed
 ```
 
 None of these need `fnpm setup`.
@@ -322,9 +323,58 @@ verified before it is decompressed, and decompression stops at 4 GiB.
 Artifacts written by another fnpm format version are refused (a warning;
 the task runs and uploads a fresh one).
 
+## Auditing a monorepo: `fnpm scan -r`
+
+A plain `fnpm scan` reads the `package.json` of the current directory, so at
+a monorepo root it only sees the root's own (mostly tooling) dependencies. With
+a workspace selection it audits what each selected package depends on:
+
+```bash
+fnpm scan -r                          # every workspace package, plus the root's dependencies
+fnpm scan --filter web...             # web and the workspace packages it uses
+fnpm scan --affected --max-risk low   # CI: packages changed since main; exit 2 above policy
+cd apps/web && fnpm scan --filter .   # just this package
+```
+
+- Each member's `dependencies`, `optionalDependencies` and (unless
+  `--prod-only`) `devDependencies` are resolved the way Node resolves them,
+  from the member's directory upwards to the workspace root. Hoisted copies
+  (npm, yarn, bun), per-member copies and pnpm's symlinked store all work,
+  and two versions of one package used by different members are two audits
+  (`left@1.0.0`, `left@2.0.0`).
+- Workspace packages are never audited as third-party code: a dependency that
+  is a member, uses `workspace:` / `link:` / `file:` / `portal:`, or resolves
+  outside any `node_modules`, is the project's own.
+- Every installed copy is audited once, however many members reach it.
+  `--depth` (default: `transitive_scan_depth`, at most 5) bounds how far each
+  member's tree is followed.
+- The root's own dependencies join `-r`, and `--affected` only when a root
+  file changed (which affects every package).
+- Exceptions (`fnpm allow`) and the policy come from the root's
+  `.fnpm/config.json`; without one, the defaults apply (no `fnpm setup`
+  needed). Nothing is written to the repository unless `--save-report` asks
+  for a JSON (and Markdown) file.
+
+The JSON report is the usual `fnpm scan --json` document (one entry per audited
+`name@version`) plus `workspace`, one entry per selected package:
+
+```json
+"workspace": [
+  { "name": "web", "path": "apps/web", "dependencies": 12, "scanned": 184,
+    "blocking": ["evil@6.6.6"], "not_installed": ["left-pad"] }
+]
+```
+
+`dependencies` counts the third-party packages it declares, `scanned` the
+installed packages it reaches, `blocking` those above `--max-risk` (default
+`low`) without a reviewed exception, and `not_installed` declared packages
+missing from `node_modules` (also a warning: run `fnpm install` first). As with
+`fnpm scan`, the run exits `2` only when `--max-risk` is given explicitly.
+
 ## MCP
 
 `fnpm mcp` exposes the same commands to agents ([MCP.md](MCP.md)):
+`scan_installed` takes `recursive`, `filter` and `affected` too (`fnpm scan -r`).
 `workspace_graph` is `fnpm graph`, `run_script` is `fnpm run <script> -r`
 (or `--filter` / `--affected` when given), both with `filter`, `affected`,
 `base` and `head`; `run_script` adds `dry_run`, `cache`, `with_deps`, `only`,
@@ -451,7 +501,7 @@ These keep monorepo support upgradable; new features follow them too:
 3. ~~Local task cache (`--cache`)~~
 4. ~~Remote cache over HTTP (Turborepo API, signed artifacts)~~
 5. ~~Task dependencies across scripts (`--with-deps`, `turbo.json` / `nx.json` `dependsOn`)~~
-6. Supply-chain audit per workspace package (`fnpm scan` across the monorepo)
+6. ~~Supply-chain audit per workspace package (`fnpm scan -r` / `--filter` / `--affected`)~~
 
 ## Known limits
 

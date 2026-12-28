@@ -34,6 +34,7 @@ pub mod task_pipeline;
 pub mod task_runner;
 pub mod ui;
 pub mod workspace;
+pub mod workspace_audit;
 mod workspace_cli;
 use config::Config;
 use detector::{cleanup_environment, detect_project_state};
@@ -121,7 +122,33 @@ fn run_command(command: Commands) -> Result<()> {
             full_report,
             save_report,
             max_risk,
-        } => execute_scan_installed(prod_only, depth, full_report, save_report, max_risk)?,
+            recursive,
+            filter,
+            affected,
+            base,
+            head,
+        } => {
+            if recursive || affected || !filter.is_empty() {
+                workspace_cli::scan(workspace_cli::ScanArgs {
+                    recursive,
+                    filter,
+                    prod_only,
+                    depth,
+                    full_report,
+                    save_report,
+                    max_risk,
+                    changes: workspace_cli::ChangeArgs {
+                        affected,
+                        base,
+                        head,
+                    },
+                })?
+            } else if head.is_some() {
+                return Err(anyhow!("--head needs --recursive, --filter or --affected"));
+            } else {
+                execute_scan_installed(prod_only, depth, full_report, save_report, max_risk)?
+            }
+        }
         Commands::Add {
             package,
             dev,
@@ -539,6 +566,38 @@ enum Commands {
             help = "Exit with code 2 if any installed package is above this risk level"
         )]
         max_risk: Option<RiskLevel>,
+        #[arg(
+            short = 'r',
+            long = "recursive",
+            visible_alias = "all",
+            help = "Monorepo: audit what every workspace package depends on"
+        )]
+        recursive: bool,
+        #[arg(
+            short = 'F',
+            long = "filter",
+            value_name = "SELECTOR",
+            help = "Monorepo: audit the dependencies of these workspace packages (same syntax as fnpm run --filter); repeatable"
+        )]
+        filter: Vec<String>,
+        #[arg(
+            long,
+            help = "Monorepo: only packages changed since --base, and the packages that depend on them"
+        )]
+        affected: bool,
+        #[arg(
+            long,
+            value_name = "REF",
+            requires = "affected",
+            help = "Git ref --affected compares with (default: the PR target on GitHub Actions, else main/master)"
+        )]
+        base: Option<String>,
+        #[arg(
+            long,
+            value_name = "REF",
+            help = "Compare --affected and [ref] selectors with this commit instead of the working tree"
+        )]
+        head: Option<String>,
     },
     /// Remove a package
     #[command(
