@@ -211,7 +211,7 @@ fn check_requested_packages(packages: &[String], min_age: u64, native: bool) -> 
     Ok(())
 }
 
-fn split_package_spec(raw: &str) -> (String, String) {
+pub fn split_package_spec(raw: &str) -> (String, String) {
     // Handles "foo", "foo@1.2.3", "@scope/foo", "@scope/foo@1.2.3".
     if let Some(rest) = raw.strip_prefix('@') {
         if let Some((scope_name, version)) = rest.split_once('@') {
