@@ -7,10 +7,13 @@
 //! - `workspaces` in the root `package.json` (npm, yarn, bun): an array, or
 //!   `{ "packages": [...] }` (yarn classic)
 //! - `workspace` in the root `deno.json` (deno): an array, or `{ "members": [...] }`
+//! - a root `nx.json` without any of those (an Nx "integrated" workspace):
+//!   every directory with a `project.json` is a member (see `nx_workspace`)
 //!
-//! Every member's `scripts` (or deno `tasks`) are its tasks. An edge A → B
-//! means A depends on B: B is a workspace package named in any of A's
-//! dependency sections. See `docs/MONOREPO.md`.
+//! Every member's `scripts` (or deno `tasks`, or Nx targets) are its tasks.
+//! An edge A → B means A depends on B: B is a workspace package named in any
+//! of A's dependency sections (in an Nx workspace, also one A's source
+//! imports, or one of its `implicitDependencies`). See `docs/MONOREPO.md`.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -20,6 +23,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::affected::{self, Changes};
+use crate::nx_workspace;
 
 /// Dependency sections that create an edge between two workspace packages.
 const DEPENDENCY_SECTIONS: [&str; 4] = [
@@ -39,6 +43,7 @@ pub enum WorkspaceSource {
     PnpmWorkspace,
     PackageJson,
     DenoJson,
+    NxJson,
 }
 
 impl WorkspaceSource {
@@ -47,6 +52,7 @@ impl WorkspaceSource {
             WorkspaceSource::PnpmWorkspace => "pnpm-workspace.yaml",
             WorkspaceSource::PackageJson => "package.json",
             WorkspaceSource::DenoJson => "deno.json",
+            WorkspaceSource::NxJson => "nx.json",
         }
     }
 }
@@ -65,6 +71,11 @@ pub struct WorkspacePackage {
     pub scripts: BTreeMap<String, String>,
     /// Workspace packages this one depends on, by name, sorted.
     pub dependencies: Vec<String>,
+    /// Nx workspaces only: the third-party packages its source imports (or
+    /// its own `package.json` declares), sorted. They are installed at the
+    /// root, and `fnpm scan --filter` audits them for this project.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub external_dependencies: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -101,8 +112,14 @@ impl Workspace {
     /// Build the workspace rooted at `root` from its member patterns.
     pub fn load(root: &Path, source: WorkspaceSource, patterns: &[String]) -> Result<Workspace> {
         let mut dirs = BTreeSet::new();
+        if source == WorkspaceSource::NxJson {
+            dirs.extend(nx_workspace::project_dirs(root));
+        }
         let mut excluded = Vec::new();
         for pattern in patterns.iter().flat_map(|p| expand_braces(p)) {
+            if source == WorkspaceSource::NxJson {
+                break;
+            }
             if let Some(negated) = pattern.strip_prefix('!') {
                 excluded.push(segments(negated));
                 continue;
@@ -136,10 +153,26 @@ impl Workspace {
         }
 
         // Resolve edges now that every name is known.
-        let names: BTreeSet<String> = index.keys().cloned().collect();
-        for pkg in &mut packages {
-            let manifest = read_json(&pkg.dir.join("package.json"))?;
-            pkg.dependencies = internal_dependencies(manifest.as_ref(), &pkg.name, &names);
+        if source == WorkspaceSource::NxJson {
+            let projects: Vec<nx_workspace::Project> = packages
+                .iter()
+                .map(|p| nx_workspace::Project {
+                    name: &p.name,
+                    path: &p.path,
+                    dir: &p.dir,
+                })
+                .collect();
+            let edges = nx_workspace::resolve_edges(root, &projects);
+            for (pkg, edges) in packages.iter_mut().zip(edges) {
+                pkg.dependencies = edges.projects;
+                pkg.external_dependencies = edges.external;
+            }
+        } else {
+            let names: BTreeSet<String> = index.keys().cloned().collect();
+            for pkg in &mut packages {
+                let manifest = read_json(&pkg.dir.join("package.json"))?;
+                pkg.dependencies = internal_dependencies(manifest.as_ref(), &pkg.name, &names);
+            }
         }
 
         Ok(Workspace {
@@ -181,13 +214,38 @@ impl Workspace {
         self.index.get(name).map(|&i| &self.packages[i])
     }
 
+    /// An Nx workspace: targets run with `nx run`, dependencies live in the
+    /// root `package.json`.
+    pub fn is_nx(&self) -> bool {
+        self.source == WorkspaceSource::NxJson
+    }
+
+    /// Add tasks to members (by name) that discovery did not see, such as
+    /// the targets Nx plugins infer. Unknown names are ignored.
+    pub fn add_tasks(&mut self, tasks: &BTreeMap<String, BTreeSet<String>>) {
+        for (name, targets) in tasks {
+            let Some(&i) = self.index.get(name) else {
+                continue;
+            };
+            let pkg = &mut self.packages[i];
+            for target in targets {
+                if !pkg.scripts.contains_key(target) {
+                    pkg.scripts
+                        .insert(target.clone(), nx_workspace::task_command(name, target));
+                }
+            }
+        }
+    }
+
     /// Would a package in `rel` (relative to the root, `/`-separated) be a
     /// member? The same rules as discovery: a pattern includes it, no `!`
     /// pattern excludes it, and wildcards never match hidden directories or
     /// `node_modules`.
     pub fn covers(&self, rel: &str) -> bool {
         let path = path_segments(rel);
-        if path.is_empty()
+        // An Nx project is whatever has a project.json, written by Nx.
+        if self.is_nx()
+            || path.is_empty()
             || path
                 .iter()
                 .any(|seg| seg == ".." || SKIPPED_DIRS.contains(&seg.as_str()))
@@ -601,6 +659,14 @@ fn declared_members(dir: &Path) -> Result<Option<(WorkspaceSource, Vec<String>)>
             return Ok(Some((WorkspaceSource::DenoJson, strings(list))));
         }
     }
+
+    // Nx without package-manager workspaces: projects are project.json files.
+    if nx_workspace::is_root(dir) {
+        return Ok(Some((
+            WorkspaceSource::NxJson,
+            vec![format!("**/{}", nx_workspace::PROJECT_FILE)],
+        )));
+    }
     Ok(None)
 }
 
@@ -632,7 +698,15 @@ fn read_member(
     } else {
         None
     };
-    if manifest.is_none() && deno.is_none() {
+    let project = if source == WorkspaceSource::NxJson {
+        nx_workspace::read_project(dir)?
+    } else {
+        None
+    };
+    if source == WorkspaceSource::NxJson && project.is_none() {
+        return Ok(None);
+    }
+    if manifest.is_none() && deno.is_none() && project.is_none() {
         return Ok(None);
     }
     let path = if rel.is_empty() {
@@ -647,7 +721,11 @@ fn read_member(
             .and_then(|v| v.as_str())
             .map(str::to_string)
     };
-    let name = field("name").unwrap_or_else(|| path.clone());
+    let name = project
+        .as_ref()
+        .and_then(|p| p.name.clone())
+        .or_else(|| field("name"))
+        .unwrap_or_else(|| path.clone());
     let version = field("version");
 
     let mut scripts = BTreeMap::new();
@@ -676,6 +754,12 @@ fn read_member(
             scripts.insert(k.clone(), cmd.to_string());
         }
     }
+    if let Some(project) = &project {
+        // Nx runs package.json scripts as targets too, all through `nx run`.
+        for target in project.targets.iter().chain(scripts.clone().keys()) {
+            scripts.insert(target.clone(), nx_workspace::task_command(&name, target));
+        }
+    }
 
     Ok(Some(WorkspacePackage {
         name,
@@ -684,6 +768,7 @@ fn read_member(
         dir: dir.to_path_buf(),
         scripts,
         dependencies: Vec::new(),
+        external_dependencies: Vec::new(),
     }))
 }
 

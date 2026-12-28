@@ -6,7 +6,7 @@
 //! unstaged and untracked changes), or a commit with `--head`. A file belongs
 //! to the workspace package whose directory contains it (the deepest one).
 //! A change to a root file that every package builds with (the lockfile, the
-//! root `package.json`, `tsconfig*.json`, ...) changes every package, except
+//! root `package.json`, `nx.json`, `tsconfig*.json`, ...) changes every package, except
 //! `pnpm-lock.yaml` and `package-lock.json`, which are compared per package
 //! (see `lockfile_diff`).
 
@@ -20,9 +20,10 @@ use crate::lockfile_diff::{self, Impact};
 use crate::workspace::{glob_segment, Workspace};
 
 /// Root files that every package depends on.
-const GLOBAL_FILES: [&str; 20] = [
+const GLOBAL_FILES: [&str; 21] = [
     "package.json",
     "pnpm-workspace.yaml",
+    "nx.json",
     "pnpm-lock.yaml",
     "package-lock.json",
     "npm-shrinkwrap.json",

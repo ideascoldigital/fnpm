@@ -59,6 +59,7 @@ src/
 ├── hooks.rs             # Hook system
 ├── adapt.rs / adapter.rs # Anti-corruption layer generation
 ├── workspace.rs         # Monorepo graph: workspace discovery, edges, --filter
+├── nx_workspace.rs      # Nx integrated workspaces: project.json projects, import edges, `nx run` delegation
 ├── task_runner.rs       # Topological, concurrent script runner over the graph
 ├── affected.rs          # git diff since a ref → changed packages (--affected, [ref])
 ├── lockfile_diff.rs     # per-package impact of a pnpm/npm lockfile change
@@ -145,6 +146,7 @@ fnpm run <script> --filter web...    # monorepo: pnpm selector syntax
 fnpm run <script> --affected         # monorepo: changed since main + dependents
 fnpm run <script> -r --cache         # monorepo: restore unchanged tasks from the local cache
 fnpm run test -F web --with-deps build  # monorepo: build web's dependencies, then test web (turbo.json/nx.json dependsOn also followed; --only ignores them)
+fnpm run build -r                    # Nx integrated workspace (nx.json + project.json): each task runs `nx run <project>:build`, in fnpm's order
 FNPM_REMOTE_CACHE_URL=… FNPM_REMOTE_CACHE_TOKEN=… fnpm run build -r --cache   # + remote cache
 fnpm graph --json                    # monorepo: packages, edges, order (+ unlisted dirs)
 fnpm add <pkg> --filter web --json   # monorepo: into one workspace package (workspace packages linked, never fetched)

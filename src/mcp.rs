@@ -999,7 +999,7 @@ pub fn tool_definitions() -> Value {
         {
             "name": "workspace_graph",
             "title": "Show the monorepo's packages and build order",
-            "description": "Read the monorepo's workspace (pnpm-workspace.yaml, package.json workspaces or deno.json) without changing anything. Returns an fnpm/v1 graph report: packages (name, path, version, scripts, internal dependencies and dependents), order (dependencies first; empty with a warning when there is a cycle) and, with affected or [ref] selectors, changes (changed files, changed packages and why).",
+            "description": "Read the monorepo's workspace (pnpm-workspace.yaml, package.json workspaces, deno.json, or the project.json files of an Nx integrated workspace) without changing anything. Returns an fnpm/v1 graph report: packages (name, path, version, scripts, internal dependencies and dependents), order (dependencies first; empty with a warning when there is a cycle) and, with affected or [ref] selectors, changes (changed files, changed packages and why).",
             "inputSchema": {
                 "type": "object",
                 "properties": selection_schema(),

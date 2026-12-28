@@ -10,6 +10,7 @@ pub mod config;
 pub mod exec_intercept;
 pub mod lockfile_diff;
 pub mod mcp;
+pub mod nx_workspace;
 pub mod output;
 pub mod package_manager;
 pub mod package_managers;

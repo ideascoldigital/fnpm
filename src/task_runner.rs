@@ -693,7 +693,8 @@ pub fn detect_manager(ws: &Workspace) -> String {
     match ws.source {
         crate::workspace::WorkspaceSource::PnpmWorkspace => "pnpm".to_string(),
         crate::workspace::WorkspaceSource::DenoJson => "deno".to_string(),
-        crate::workspace::WorkspaceSource::PackageJson => "npm".to_string(),
+        crate::workspace::WorkspaceSource::PackageJson
+        | crate::workspace::WorkspaceSource::NxJson => "npm".to_string(),
     }
 }
 

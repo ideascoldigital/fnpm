@@ -96,7 +96,7 @@ fn find_workspace(head: Option<String>) -> Result<(Workspace, std::path::PathBuf
     let cwd = std::env::current_dir()?;
     let mut ws = Workspace::find(&cwd)?.ok_or_else(|| {
         anyhow!(
-            "not inside a monorepo: no workspaces in package.json, pnpm-workspace.yaml or deno.json"
+            "not inside a monorepo: no workspaces in package.json, pnpm-workspace.yaml or deno.json, and no nx.json"
         )
     })?;
     ws.set_head(head);
@@ -212,6 +212,9 @@ struct RunReport {
     script: String,
     root: String,
     package_manager: String,
+    /// `nx` in an Nx workspace, whose tasks run with `nx run`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner: Option<&'static str>,
     concurrency: usize,
     dry_run: bool,
     tasks: Vec<TaskReport>,
@@ -238,16 +241,47 @@ struct ScriptsReport {
     scripts: BTreeMap<String, Vec<String>>,
 }
 
+/// In an Nx workspace, the workspace's own Nx (which runs every task) and
+/// the targets it knows beyond `project.json`, added to the members. Without
+/// Nx installed, only a dry run or a listing goes on, with a warning.
+fn nx_runner(ws: &mut Workspace, must_run: bool) -> Result<Option<std::path::PathBuf>> {
+    use crate::nx_workspace;
+    if !ws.is_nx() {
+        return Ok(None);
+    }
+    let nx = match nx_workspace::binary(&ws.root) {
+        Ok(nx) => nx,
+        Err(e) if must_run => return Err(e),
+        Err(e) => {
+            output::warn(format!("{e}; only the targets in project.json are listed"));
+            return Ok(None);
+        }
+    };
+    match nx_workspace::targets(&ws.root, &nx) {
+        Ok(targets) => ws.add_tasks(&targets),
+        Err(e) => output::warn(format!(
+            "{e}; only the targets in project.json and package.json are known"
+        )),
+    }
+    Ok(Some(nx))
+}
+
 pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
-    let (ws, cwd) = find_workspace(args.changes.head.clone())?;
+    let (mut ws, cwd) = find_workspace(args.changes.head.clone())?;
     let selected = select(&ws, &args.filter, &cwd, &args.changes)?;
     print_changes(&ws, selected.len());
+    let nx = nx_runner(&mut ws, script.is_some() && !args.dry_run)?;
 
     let Some(script) = script else {
         return list_scripts(&ws, &selected);
     };
 
-    let manager = task_runner::detect_manager(&ws);
+    // Nx runs an Nx workspace's tasks; the package manager runs the others.
+    let manager = if ws.is_nx() {
+        "nx".to_string()
+    } else {
+        task_runner::detect_manager(&ws)
+    };
     let concurrency = args
         .concurrency
         .unwrap_or_else(|| {
@@ -406,19 +440,24 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
     } else if tasks.is_empty() {
         Vec::new()
     } else {
-        let binary = binary_for(&manager)?;
+        let binary = match &nx {
+            Some(nx) => nx.display().to_string(),
+            None => binary_for(&manager)?,
+        };
         let opts = RunOptions {
             concurrency,
             bail: args.bail,
             cache,
             remote: remote.clone(),
         };
-        let outcomes = task_runner::execute(
-            &tasks,
-            &binary,
-            &|t: &task_runner::Task| task_runner::run_args(&manager, &t.script),
-            &opts,
-        );
+        let args_for = |t: &task_runner::Task| {
+            if nx.is_some() {
+                crate::nx_workspace::run_args(&t.package, &t.script)
+            } else {
+                task_runner::run_args(&manager, &t.script)
+            }
+        };
+        let outcomes = task_runner::execute(&tasks, &binary, &args_for, &opts);
         if cache {
             crate::task_cache::prune(crate::task_cache::MAX_IDLE);
         }
@@ -465,7 +504,12 @@ pub fn run(script: Option<String>, args: RunArgs) -> Result<()> {
             ok,
             script: script.clone(),
             root: ws.root.display().to_string(),
-            package_manager: manager.clone(),
+            package_manager: if ws.is_nx() {
+                task_runner::detect_manager(&ws)
+            } else {
+                manager.clone()
+            },
+            runner: ws.is_nx().then_some("nx"),
             concurrency,
             dry_run: args.dry_run,
             tasks: tasks
@@ -694,7 +738,19 @@ pub fn graph(filter: Vec<String>, changes: ChangeArgs) -> Result<()> {
         say!();
         say!("{} {}", "Order:".green().bold(), order.join(" → "));
     }
-    if !unlisted.is_empty() {
+    if !unlisted.is_empty() && ws.is_nx() {
+        say!();
+        say!(
+            "{} {} has a package.json but no project.json, so it is not an Nx project: {}",
+            "Not in the workspace:".yellow().bold(),
+            if unlisted.len() == 1 {
+                "this directory"
+            } else {
+                "each of these directories"
+            },
+            unlisted.join(", ")
+        );
+    } else if !unlisted.is_empty() {
         say!();
         say!(
             "{} {} has a package.json but no pattern in {} includes it ({}), so it is not a workspace package: {}",
@@ -720,6 +776,31 @@ pub struct ScanArgs {
     pub changes: ChangeArgs,
 }
 
+/// Packages the root `package.json` declares only in `devDependencies`.
+fn root_dev_only(root: &std::path::Path) -> BTreeSet<String> {
+    let Some(manifest) = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    else {
+        return BTreeSet::new();
+    };
+    let names = |section: &str| -> BTreeSet<String> {
+        manifest
+            .get(section)
+            .and_then(|v| v.as_object())
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let runtime: BTreeSet<String> = ["dependencies", "optionalDependencies", "peerDependencies"]
+        .iter()
+        .flat_map(|s| names(s))
+        .collect();
+    names("devDependencies")
+        .into_iter()
+        .filter(|n| !runtime.contains(n))
+        .collect()
+}
+
 /// Audit what the selected workspace packages depend on, as installed.
 /// Writes nothing into the repository unless `--save-report` asks for it.
 pub fn scan(args: ScanArgs) -> Result<()> {
@@ -739,6 +820,9 @@ pub fn scan(args: ScanArgs) -> Result<()> {
         .unwrap_or_else(|| config.get_transitive_scan_depth())
         .min(5);
     let policy = args.max_risk.unwrap_or(RiskLevel::Low);
+    // An Nx project's imports of what only the root's devDependencies
+    // declare are tooling (tests, builds): left out with --prod-only.
+    let dev_only = root_dev_only(&ws.root);
 
     let mut members: Vec<Member> = selected
         .iter()
@@ -747,6 +831,12 @@ pub fn scan(args: ScanArgs) -> Result<()> {
             name: p.name.clone(),
             path: p.path.clone(),
             dir: p.dir.clone(),
+            imports: p
+                .external_dependencies
+                .iter()
+                .filter(|d| !(args.prod_only && dev_only.contains(*d)))
+                .cloned()
+                .collect(),
         })
         .collect();
     // The root's own (tooling) dependencies run in CI too; with --affected,
@@ -771,6 +861,7 @@ pub fn scan(args: ScanArgs) -> Result<()> {
                 name,
                 path: ".".to_string(),
                 dir: ws.root.clone(),
+                imports: Vec::new(),
             },
         );
     }
