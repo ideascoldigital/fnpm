@@ -355,50 +355,7 @@ impl SecurityScanner {
     }
 
     fn find_package_json(&self, package: &str) -> Result<PathBuf> {
-        // Clean package name (remove version specifiers)
-        let clean_name = package.split('@').next().unwrap_or(package);
-        let clean_name = clean_name.split('/').next_back().unwrap_or(clean_name);
-
-        // Try different possible locations
-        let possible_paths = vec![
-            self.temp_dir
-                .join("node_modules")
-                .join(package)
-                .join("package.json"),
-            self.temp_dir
-                .join("node_modules")
-                .join(clean_name)
-                .join("package.json"),
-        ];
-
-        for path in possible_paths {
-            if path.exists() {
-                return Ok(path);
-            }
-        }
-
-        // Fallback: search in node_modules
-        let node_modules = self.temp_dir.join("node_modules");
-        if node_modules.exists() {
-            for entry in fs::read_dir(node_modules)? {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    let pkg_json = entry.path().join("package.json");
-                    if pkg_json.exists() {
-                        let content = fs::read_to_string(&pkg_json)?;
-                        if let Ok(json) = serde_json::from_str::<Value>(&content) {
-                            if let Some(name) = json.get("name").and_then(|n| n.as_str()) {
-                                if name == package || name == clean_name {
-                                    return Ok(pkg_json);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Err(anyhow!("Could not find package.json for {}", package))
+        find_package_json_in(&self.temp_dir.join("node_modules"), package)
     }
 
     pub fn analyze_package_json(&self, path: &Path, package_name: &str) -> Result<PackageAudit> {
@@ -420,7 +377,9 @@ impl SecurityScanner {
             .unwrap_or_default();
 
         let mut audit = PackageAudit {
-            package_name: package_name.to_string(),
+            // `name@1.2.3` names the package `name`: reports, the risk policy
+            // and `fnpm allow` exceptions key on the bare name plus `version`.
+            package_name: crate::package_manager::split_package_spec(package_name).0,
             version: json
                 .get("version")
                 .and_then(|v| v.as_str())
@@ -2732,8 +2691,92 @@ pub fn print_protections_banner(min_age_minutes: u64, block_exotic: bool, allow_
     }
 }
 
+/// The `package.json` of `package` (a name, or `name@spec`, scoped or not)
+/// installed in `node_modules`.
+fn find_package_json_in(node_modules: &Path, package: &str) -> Result<PathBuf> {
+    // `@scope/name@1.2.3` → `@scope/name`: the version is not part of the path.
+    let (name, _) = crate::package_manager::split_package_spec(package);
+    let direct = node_modules.join(&name).join("package.json");
+    if direct.is_file() {
+        return Ok(direct);
+    }
+
+    // Fallback: a manifest whose `name` matches, one level down or inside a
+    // scope directory (aliases install under another directory name).
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(node_modules).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if entry.file_name().to_string_lossy().starts_with('@') {
+            dirs.extend(
+                fs::read_dir(entry.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path()),
+            );
+        } else {
+            dirs.push(entry.path());
+        }
+    }
+    for dir in dirs {
+        let pkg_json = dir.join("package.json");
+        let Ok(content) = fs::read_to_string(&pkg_json) else {
+            continue;
+        };
+        if let Ok(json) = serde_json::from_str::<Value>(&content) {
+            if json.get("name").and_then(|n| n.as_str()) == Some(name.as_str()) {
+                return Ok(pkg_json);
+            }
+        }
+    }
+
+    Err(anyhow!("Could not find package.json for {}", package))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_scoped_packages_with_a_version() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let nm = dir.path().join("node_modules");
+        for (path, name) in [
+            ("@expo/serve-sim", "@expo/serve-sim"),
+            ("left-pad", "left-pad"),
+            ("@x/alias-dir", "@x/real"),
+        ] {
+            fs::create_dir_all(nm.join(path)).unwrap();
+            fs::write(
+                nm.join(path).join("package.json"),
+                format!(r#"{{"name":"{name}"}}"#),
+            )
+            .unwrap();
+        }
+        let found = |spec: &str| find_package_json_in(&nm, spec).unwrap();
+        assert_eq!(
+            found("@expo/serve-sim@0.16.0"),
+            nm.join("@expo/serve-sim/package.json")
+        );
+        assert_eq!(
+            found("@expo/serve-sim"),
+            nm.join("@expo/serve-sim/package.json")
+        );
+        assert_eq!(
+            found("@expo/serve-sim@^0.16"),
+            nm.join("@expo/serve-sim/package.json")
+        );
+        assert_eq!(found("left-pad@1.3.0"), nm.join("left-pad/package.json"));
+        assert_eq!(found("@x/real@1"), nm.join("@x/alias-dir/package.json"));
+        assert!(find_package_json_in(&nm, "@other/missing@1.0.0").is_err());
+
+        let scanner = SecurityScanner::new("npm".to_string()).unwrap();
+        let audit = scanner
+            .analyze_package_json(&found("@expo/serve-sim@0.16.0"), "@expo/serve-sim@0.16.0")
+            .unwrap();
+        assert_eq!(audit.package_name, "@expo/serve-sim");
+    }
+
     use super::*;
     use tempfile::TempDir;
 
