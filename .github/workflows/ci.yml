@@ -28,12 +28,12 @@ jobs:
     name: Test Suite
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         rust: [stable, beta]
         exclude:
           - os: windows-latest
             rust: beta
-          - os: macos-15
+          - os: macos-latest
             rust: beta
     runs-on: ${{ matrix.os }}
     steps:
