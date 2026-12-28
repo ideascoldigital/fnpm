@@ -18,6 +18,7 @@ pub mod release_age;
 pub mod remote_cache;
 pub mod report;
 pub mod security;
+pub mod self_update;
 pub mod task_cache;
 pub mod task_pipeline;
 pub mod task_runner;

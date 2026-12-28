@@ -30,6 +30,7 @@ pub mod release_age;
 pub mod remote_cache;
 pub mod report;
 pub mod security;
+pub mod self_update;
 pub mod task_cache;
 pub mod task_pipeline;
 pub mod task_runner;
@@ -3895,119 +3896,7 @@ fn execute_self_update() -> Result<()> {
             .bold()
     );
     println!();
-
-    // Show current version
-    let current_version = env!("FNPM_VERSION");
-    println!(
-        "{}: {}",
-        "Current version".green().bold(),
-        current_version.bright_white()
-    );
-    println!();
-
-    // Get current binary path
-    let current_exe = std::env::current_exe()?;
-    let current_exe_str = current_exe.to_string_lossy();
-
-    // Create a temporary update script that will run after this process exits
-    let temp_dir = std::env::temp_dir();
-    let update_script = temp_dir.join("fnpm_update.sh");
-
-    let script_content = format!(
-        r#"#!/bin/bash
-# FNPM Self-Update Script
-# This script runs after fnpm exits to replace the binary
-
-sleep 1  # Wait for fnpm to exit
-
-echo "📥 Downloading latest version..."
-
-# Detect OS and architecture
-OS="$(uname -s)"
-ARCH="$(uname -m)"
-
-case "$OS" in
-    Darwin) OS="macos" ;;
-    Linux) OS="linux" ;;
-    *) echo "Unsupported OS: $OS"; exit 1 ;;
-esac
-
-case "$ARCH" in
-    x86_64) ARCH="amd64" ;;
-    arm64|aarch64) ARCH="arm64" ;;
-    *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
-esac
-
-# Get latest version
-LATEST_VERSION=$(curl -s https://api.github.com/repos/ideascoldigital/fnpm/releases/latest | grep '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/')
-
-if [ -z "$LATEST_VERSION" ]; then
-    echo "❌ Failed to fetch latest version"
-    exit 1
-fi
-
-echo "Latest version: $LATEST_VERSION"
-
-# Download new binary to temp location
-TEMP_BINARY="{}.new"
-DOWNLOAD_URL="https://github.com/ideascoldigital/fnpm/releases/download/$LATEST_VERSION/fnpm-$OS-$ARCH"
-
-echo "Downloading from: $DOWNLOAD_URL"
-if ! curl -fsSL "$DOWNLOAD_URL" -o "$TEMP_BINARY"; then
-    echo "❌ Failed to download new version"
-    exit 1
-fi
-
-# Make it executable
-chmod +x "$TEMP_BINARY"
-
-# Replace the old binary
-if mv "$TEMP_BINARY" "{}"; then
-    echo ""
-    echo "✅ FNPM updated successfully to $LATEST_VERSION!"
-    echo ""
-    echo "Run 'fnpm version' to verify the new version."
-else
-    echo "❌ Failed to replace binary"
-    rm -f "$TEMP_BINARY"
-    exit 1
-fi
-
-# Clean up this script
-rm -f "$0"
-"#,
-        current_exe_str, current_exe_str
-    );
-
-    // Write the script
-    std::fs::write(&update_script, script_content)?;
-
-    // Make it executable
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&update_script)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&update_script, perms)?;
-    }
-
-    println!("{}", "🔄 Starting update process...".bright_blue());
-
-    // Execute the script in background
-    std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "nohup '{}' > /dev/null 2>&1 &",
-            update_script.to_string_lossy()
-        ))
-        .spawn()?;
-
-    println!();
-    println!(
-        "{}",
-        "⏳ Update is running in background...".bright_yellow()
-    );
-    println!("{}", "   This may take a few seconds.".bright_white());
+    self_update::run(env!("FNPM_VERSION"))?;
     println!();
     println!(
         "{} {} {}",
@@ -4017,7 +3906,6 @@ rm -f "$0"
             .bright_cyan()
             .underline()
     );
-
     Ok(())
 }
 
