@@ -258,6 +258,10 @@ impl<R: Runner> Server<R> {
                     a.push(format!("--depth={depth}"));
                 }
                 push_max_risk(&mut a, args)?;
+                if opt_bool(args, "recursive")? {
+                    a.push("--recursive".to_string());
+                }
+                push_selection(&mut a, args)?;
                 a
             }
             "allow_package" => {
@@ -749,6 +753,22 @@ fn selection_schema() -> Map<String, Value> {
     props
 }
 
+fn scan_installed_properties() -> Map<String, Value> {
+    let mut props = selection_schema();
+    props.insert(
+        "prod_only".into(),
+        json!({ "type": "boolean", "description": "Skip devDependencies." }),
+    );
+    props.insert("depth".into(), json!({ "type": "integer", "minimum": 0, "maximum": 5, "description": "Transitive depth (default: project config)." }));
+    props.insert(
+        "max_risk".into(),
+        max_risk_schema("Default: low (only affects summary.blocking)."),
+    );
+    props.insert("recursive".into(), json!({ "type": "boolean", "description": "Monorepo: audit the dependencies of every workspace package (and the root's)." }));
+    props.insert("cwd".into(), cwd_schema());
+    props
+}
+
 fn run_script_properties() -> Map<String, Value> {
     let mut props = selection_schema();
     props.insert("script".into(), json!({ "type": "string", "description": "Script name from package.json, e.g. build, test, lint." }));
@@ -820,15 +840,10 @@ pub fn tool_definitions() -> Value {
         {
             "name": "scan_installed",
             "title": "Audit installed dependencies",
-            "description": "Audit what is in node_modules. decision 'audited'; summary.blocking lists packages above max_risk without a reviewed exception.",
+            "description": "Audit what is in node_modules. decision 'audited'; summary.blocking lists packages above max_risk without a reviewed exception. In a monorepo, recursive (every workspace package and the root), filter or affected audit what each selected workspace package depends on, resolved from its own directory; the result adds workspace: per package, how many dependencies it declares and reaches, which of them block, and not_installed.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "prod_only": { "type": "boolean", "description": "Skip devDependencies." },
-                    "depth": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Transitive depth (default: project config)." },
-                    "max_risk": max_risk_schema("Default: low (only affects summary.blocking)."),
-                    "cwd": cwd_schema()
-                },
+                "properties": scan_installed_properties(),
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
@@ -1208,6 +1223,40 @@ mod tests {
                 "--yes"
             ]
         );
+    }
+
+    #[test]
+    fn scan_installed_takes_a_workspace_selection() {
+        let fake = FakeRunner::answering(0, RUN_REPORT, "");
+        let srv = server(&fake);
+        srv.handle_message(&call("scan_installed", json!({})))
+            .unwrap();
+        assert_eq!(args_of(&fake, 0), vec!["scan", "--json", "--yes"]);
+        srv.handle_message(&call(
+            "scan_installed",
+            json!({ "recursive": true, "affected": true, "base": "origin/main", "max_risk": "medium", "prod_only": true }),
+        ))
+        .unwrap();
+        assert_eq!(
+            args_of(&fake, 1),
+            vec![
+                "scan",
+                "--prod-only",
+                "--max-risk=medium",
+                "--recursive",
+                "--affected",
+                "--base=origin/main",
+                "--json",
+                "--yes"
+            ]
+        );
+        let reply = srv
+            .handle_message(&call(
+                "scan_installed",
+                json!({ "filter": ["-x"], "head": "--p" }),
+            ))
+            .unwrap();
+        assert_eq!(error_code(&reply), INVALID_PARAMS);
     }
 
     #[test]

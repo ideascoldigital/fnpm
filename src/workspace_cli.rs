@@ -686,3 +686,178 @@ pub fn graph(filter: Vec<String>, changes: ChangeArgs) -> Result<()> {
     }
     Ok(())
 }
+
+/// `fnpm scan -r` / `--filter` / `--affected`.
+pub struct ScanArgs {
+    pub recursive: bool,
+    pub filter: Vec<String>,
+    pub prod_only: bool,
+    pub depth: Option<usize>,
+    pub full_report: bool,
+    pub save_report: Option<String>,
+    pub max_risk: Option<crate::security::RiskLevel>,
+    pub changes: ChangeArgs,
+}
+
+/// Audit what the selected workspace packages depend on, as installed.
+/// Writes nothing into the repository unless `--save-report` asks for it.
+pub fn scan(args: ScanArgs) -> Result<()> {
+    use crate::config::Config;
+    use crate::report::{self, Decision, ReportContext};
+    use crate::security::{RiskLevel, SecurityScanner};
+    use crate::workspace_audit::{self, Member};
+
+    let (ws, cwd) = find_workspace(args.changes.head.clone())?;
+    let selected = select(&ws, &args.filter, &cwd, &args.changes)?;
+    print_changes(&ws, selected.len());
+
+    // Works before `fnpm setup`: defaults, plus the root's exceptions if any.
+    let config = Config::load_from(&ws.root).unwrap_or_else(|_| Config::new(String::new()));
+    let depth = args
+        .depth
+        .unwrap_or_else(|| config.get_transitive_scan_depth())
+        .min(5);
+    let policy = args.max_risk.unwrap_or(RiskLevel::Low);
+
+    let mut members: Vec<Member> = selected
+        .iter()
+        .filter_map(|name| ws.get(name))
+        .map(|p| Member {
+            name: p.name.clone(),
+            path: p.path.clone(),
+            dir: p.dir.clone(),
+        })
+        .collect();
+    // The root's own (tooling) dependencies run in CI too; with --affected,
+    // only when a root file changed (which affects every package).
+    let root_changed = ws
+        .recorded_changes()
+        .iter()
+        .any(|c| !c.global_changes.is_empty());
+    let with_root = args.recursive
+        && args.filter.is_empty()
+        && (!args.changes.affected || root_changed)
+        && !members.iter().any(|m| m.path == ".");
+    if with_root {
+        let name = std::fs::read_to_string(ws.root.join("package.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "(root)".to_string());
+        members.insert(
+            0,
+            Member {
+                name,
+                path: ".".to_string(),
+                dir: ws.root.clone(),
+            },
+        );
+    }
+
+    say!(
+        "{} auditing the installed dependencies of {} package(s) (depth {}{})",
+        "fnpm:".cyan().bold(),
+        members.len(),
+        depth,
+        if args.prod_only {
+            ", no devDependencies"
+        } else {
+            ""
+        }
+    );
+    let names: BTreeSet<String> = ws.packages.iter().map(|p| p.name.clone()).collect();
+    let scanner = SecurityScanner::new(task_runner::detect_manager(&ws))?;
+    let spinner = indicatif::ProgressBar::new_spinner();
+    if output::is_json() {
+        spinner.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+    let scan = workspace_audit::scan(
+        &scanner,
+        &ws.root,
+        &members,
+        &names,
+        !args.prod_only,
+        depth,
+        &mut |pkg| {
+            spinner.set_message(format!("auditing {pkg}"));
+            spinner.tick();
+        },
+    )?;
+    spinner.finish_and_clear();
+    for warning in &scan.warnings {
+        output::warn(warning.clone());
+    }
+    let member_reports = scan.member_reports(policy, &config);
+    let not_installed: usize = member_reports.iter().map(|m| m.not_installed.len()).sum();
+    if not_installed > 0 {
+        output::warn(format!(
+            "{not_installed} declared dependenc(ies) are not installed: run fnpm install first"
+        ));
+    }
+
+    if !output::is_json() {
+        if !scan.result.package_audits.is_empty() {
+            scanner.display_transitive_summary_with_options(&scan.result, args.full_report);
+        }
+        say!();
+        for m in &member_reports {
+            let status = if m.blocking.is_empty() {
+                "✓".green().to_string()
+            } else {
+                format!(
+                    "{} {} blocking: {}",
+                    "✗".red(),
+                    m.blocking.len(),
+                    m.blocking.join(", ")
+                )
+            };
+            let missing = if m.not_installed.is_empty() {
+                String::new()
+            } else {
+                format!(", {} not installed", m.not_installed.len())
+            };
+            let detail = format!(
+                "({}: {} declared, {} reached{})",
+                m.path, m.dependencies, m.scanned, missing
+            );
+            say!("  {} {} {}", m.name.bright_white(), detail.dimmed(), status);
+        }
+    }
+    if let Some(filename) = &args.save_report {
+        scanner.export_transitive_to_json(&scan.result, filename)?;
+        let markdown = std::path::Path::new(filename).with_extension("md");
+        scanner.export_transitive_to_markdown(&scan.result, &markdown.to_string_lossy())?;
+    }
+
+    let blocking = report::blocking_packages(scan.result.package_audits.values(), policy, &config);
+    if output::is_json() {
+        let ctx = ReportContext {
+            command: "scan",
+            requested: &[],
+            max_risk: policy,
+            interactive: output::is_interactive(),
+            config: &config,
+            source_root: Some(&ws.root),
+        };
+        let mut report = report::build_report(
+            &ctx,
+            scan.result.package_audits.values(),
+            Decision::Audited,
+            None,
+            output::take_warnings(),
+        );
+        report.workspace = Some(member_reports);
+        report::print(&report);
+    }
+
+    // Like `fnpm scan`: risk fails the run only with an explicit policy.
+    if args.max_risk.is_some() && !blocking.is_empty() {
+        return Err(output::blocked(format!(
+            "{} installed package(s) exceed the '{}' risk policy: {}",
+            blocking.len(),
+            policy.as_str(),
+            blocking.join(", ")
+        )));
+    }
+    Ok(())
+}

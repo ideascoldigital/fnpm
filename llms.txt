@@ -134,6 +134,7 @@ fnpm add -D <package>
 fnpm add <package> --dry-run --json   # audit only, machine-readable
 fnpm allow <package>@<version> --reason "..."
 fnpm scan --json
+fnpm scan -r --json                  # monorepo: each workspace package's dependencies (+ "workspace" per package)
 fnpm remove <package>
 
 # Scripts

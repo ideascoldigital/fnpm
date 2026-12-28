@@ -65,6 +65,11 @@ plus the git `changes` behind an `--affected` or `[ref]` selection; see
 [MONOREPO.md](MONOREPO.md#json---json). A failed task exits `1`, and its
 `output_tail` holds the last lines it printed.
 
+In a monorepo, `fnpm scan -r` (or `--filter`, `--affected`) audits what each
+workspace package depends on and adds a `workspace` array to the report: per
+package, `dependencies`, `scanned`, `blocking` and `not_installed`; see
+[MONOREPO.md](MONOREPO.md#auditing-a-monorepo-fnpm-scan--r).
+
 `fnpm scan` exits with `2` only when `--max-risk` is given explicitly, so it can
 gate CI without changing the default behaviour.
 

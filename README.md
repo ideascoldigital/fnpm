@@ -243,6 +243,7 @@ fnpm run build -r --cache        # skip what did not change (local cache, no con
 | `fnpm add <pkg>` | Add package (`-D` dev, `--dry-run` audit only, `--max-risk <level>`) |
 | `fnpm allow <pkg>@<ver> --reason "..."` | Record a reviewed exception (`--list`, `--remove`) |
 | `fnpm scan` | Audit installed dependencies (`--max-risk` to fail CI) |
+| `fnpm scan -r` / `--filter <sel>` / `--affected` | Monorepo: audit what each workspace package depends on, as installed |
 | `fnpm mcp` | MCP server on stdio for AI agents ([docs](docs/MCP.md)) |
 | `fnpm remove <pkg>` | Remove package |
 | `fnpm adapt <pkg> [--ai]` | Generate anti-corruption layer (port + adapter); `--ai` adds local Ollama review |

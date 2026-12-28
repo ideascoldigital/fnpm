@@ -41,7 +41,7 @@ every tool also accepts a `cwd` argument to target another project.
 | `audit_package` | `packages` (required), `max_risk`, `cwd` | Audit without installing (`fnpm add --dry-run`) |
 | `add_package` | `packages` (required), `dev`, `max_risk`, `cwd` | Audit, then install |
 | `install` | `cwd` | Install package.json/lockfile through the supply-chain gate |
-| `scan_installed` | `prod_only`, `depth` (0-5), `max_risk`, `cwd` | Audit what is in `node_modules` |
+| `scan_installed` | `prod_only`, `depth` (0-5), `max_risk`, `recursive`, `filter`, `affected`, `base`, `head`, `cwd` | Audit what is in `node_modules`; in a monorepo, what each selected workspace package depends on (adds `workspace`) |
 | `allow_package` | `package` as `name@exact-version` (required), `reason` (required), `cwd` | Record a reviewed exception |
 | `list_allowed` | `cwd` | List reviewed exceptions |
 | `adapt_package` | `package` (required), `cwd` | Generate a port + adapter from the project's usage of a package (`fnpm adapt`); never overwrites |

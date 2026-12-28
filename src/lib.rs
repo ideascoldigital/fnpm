@@ -22,6 +22,7 @@ pub mod task_pipeline;
 pub mod task_runner;
 pub mod ui;
 pub mod workspace;
+pub mod workspace_audit;
 
 pub use ast_analyzer::{
     AnalysisReport, DockerfileAnalyzer, JsAnalyzer, PackageJsonAnalyzer, YamlAnalyzer,
