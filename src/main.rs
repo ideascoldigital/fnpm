@@ -1681,6 +1681,15 @@ fn allow_root_changes() {
     std::env::set_var("npm_config_ignore_workspace_root_check", "true");
 }
 
+/// Make `dir` the current directory for the package manager calls that
+/// follow, as a plain path: on Windows a canonical `\\?\C:\...` path would
+/// reach npm as its working directory, which does not match the workspace
+/// paths it resolves.
+fn enter_dir(dir: &Path) -> Result<()> {
+    std::env::set_current_dir(workspace_deps::plain_path(dir))?;
+    Ok(())
+}
+
 /// Puts the process back in the directory it started in.
 struct CwdGuard(std::path::PathBuf);
 
@@ -1710,7 +1719,7 @@ fn execute_add(packages: Vec<String>, opts: AddOptions) -> Result<()> {
             }
             Some(WorkspaceScope::Root(ws)) => {
                 let _guard = CwdGuard::new()?;
-                std::env::set_current_dir(&ws.root)?;
+                enter_dir(&ws.root)?;
                 allow_root_changes();
                 return execute_add(
                     packages,
@@ -1903,11 +1912,11 @@ fn workspace_add(
                 if t.path == "." {
                     allow_root_changes();
                 }
-                std::env::set_current_dir(&t.dir)?;
+                enter_dir(&t.dir)?;
                 pm.add(registry.clone(), opts.dev, false)?;
             }
         }
-        std::env::set_current_dir(&ws.root)?;
+        enter_dir(&ws.root)?;
         if registry.is_empty() && targets.iter().any(|t| !t.linked.is_empty()) {
             pm.install(None)?;
         }
@@ -2461,7 +2470,7 @@ fn execute_remove(packages: Vec<String>, filter: Vec<String>, workspace_root: bo
         }
         Some(WorkspaceScope::Root(ws)) => {
             let _guard = CwdGuard::new()?;
-            std::env::set_current_dir(&ws.root)?;
+            enter_dir(&ws.root)?;
             allow_root_changes();
             return execute_remove(packages, Vec::new(), false);
         }
@@ -2547,10 +2556,10 @@ fn workspace_remove(
         if t.path == "." {
             allow_root_changes();
         }
-        std::env::set_current_dir(&t.dir)?;
+        enter_dir(&t.dir)?;
         pm.remove(found)?;
     }
-    std::env::set_current_dir(&ws.root)?;
+    enter_dir(&ws.root)?;
     sync_target_lockfile(config)
 }
 
@@ -2825,7 +2834,7 @@ fn create_member(
             .push("Run `fnpm install` at the workspace root to link the new package.".to_string());
     } else {
         let _guard = CwdGuard::new()?;
-        std::env::set_current_dir(&ws.root)?;
+        enter_dir(&ws.root)?;
         let pm = create_package_manager(&manager, Some(config.global_cache_path.clone()))?;
         pm.install(None)?;
         sync_target_lockfile(config)?;

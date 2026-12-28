@@ -333,6 +333,17 @@ pub const MEMBER_LEFTOVERS: [&str; 6] = [
     "bun.lockb",
 ];
 
+/// `path` without Windows' verbatim prefix (`\\?\C:\x` → `C:\x`), which
+/// `fs::canonicalize` adds and child processes such as npm do not expect.
+/// UNC paths and every other platform are left unchanged.
+pub fn plain_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if cfg!(windows) && !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Is `dir` missing or an empty directory?
 pub fn is_free(dir: &Path) -> bool {
     match fs::read_dir(dir) {
@@ -368,6 +379,22 @@ mod tests {
         }
         let ws = Workspace::find(dir.path()).unwrap().unwrap();
         (dir, ws)
+    }
+
+    #[test]
+    fn plain_paths_drop_only_the_windows_verbatim_prefix() {
+        let verbatim = Path::new(r"\\?\C:\repo\apps");
+        let unc = Path::new(r"\\?\UNC\server\share");
+        if cfg!(windows) {
+            assert_eq!(plain_path(verbatim), PathBuf::from(r"C:\repo\apps"));
+        } else {
+            assert_eq!(plain_path(verbatim), verbatim.to_path_buf());
+        }
+        assert_eq!(plain_path(unc), unc.to_path_buf());
+        assert_eq!(
+            plain_path(Path::new("/repo/apps")),
+            PathBuf::from("/repo/apps")
+        );
     }
 
     #[test]
