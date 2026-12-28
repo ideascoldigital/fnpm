@@ -33,6 +33,10 @@ pub struct Member {
     /// Relative to the workspace root (`.` for the root).
     pub path: String,
     pub dir: PathBuf,
+    /// Third-party packages its source imports, audited with what its
+    /// `package.json` declares (Nx projects, whose dependencies are declared
+    /// at the root).
+    pub imports: Vec<String>,
 }
 
 /// What one member reaches.
@@ -116,7 +120,14 @@ pub fn scan(
         let dir = fs::canonicalize(&member.dir).unwrap_or_else(|_| member.dir.clone());
         let mut reach = Reach::default();
         let mut queue: Vec<(String, PathBuf, usize)> = Vec::new();
-        for name in declared(&dir, include_dev, workspace, &mut warnings) {
+        let mut names = declared(&dir, include_dev, workspace, &mut warnings);
+        for name in &member.imports {
+            if !workspace.contains(name) && !names.contains(name) && is_package_name(name) {
+                names.push(name.clone());
+            }
+        }
+        names.sort();
+        for name in names {
             reach.declared.push(name.clone());
             queue.push((name, dir.clone(), 0));
         }
@@ -319,6 +330,7 @@ mod tests {
             name: name.into(),
             path: path.into(),
             dir: root.join(path),
+            imports: Vec::new(),
         }
     }
 

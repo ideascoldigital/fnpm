@@ -1405,3 +1405,270 @@ fn graph_points_out_directories_the_workspace_does_not_include() {
     let output = fnpm(root).args(["graph", "--json"]).output().unwrap();
     assert!(stdout_json(&output).get("unlisted").is_none());
 }
+
+// ------------------------------------------------------------------ Nx
+
+/// An Nx integrated workspace, committed on `main`, then on `feature`:
+/// api imports utils through a tsconfig alias, api-e2e depends on api
+/// implicitly, and every dependency is declared at the root.
+fn nx_monorepo() -> Option<TempDir> {
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("git not found, skipping");
+        return None;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write_json(&root.join("nx.json"), json!({"targetDefaults": {}}));
+    write_json(
+        &root.join("package.json"),
+        json!({"name": "@acme/source", "private": true,
+               "dependencies": {"express": "1.0.0"},
+               "devDependencies": {"jest-tool": "1.0.0"}}),
+    );
+    write_json(
+        &root.join("tsconfig.base.json"),
+        json!({"compilerOptions": {"paths": {"@acme/utils": ["libs/utils/src/index.ts"]}}}),
+    );
+    write_json(
+        &root.join("apps/api/project.json"),
+        json!({"name": "api", "targets": {"build": {"executor": "@nx/webpack:webpack"}}}),
+    );
+    let source = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    source(
+        "apps/api/src/main.ts",
+        "import express from 'express';\nimport { u } from '@acme/utils';\nimport { readFileSync } from 'node:fs';\n",
+    );
+    write_json(
+        &root.join("apps/api-e2e/project.json"),
+        json!({"name": "api-e2e", "implicitDependencies": ["api"]}),
+    );
+    source("apps/api-e2e/src/api.spec.ts", "import 'jest-tool';\n");
+    write_json(
+        &root.join("libs/utils/project.json"),
+        json!({"name": "utils"}),
+    );
+    write_json(
+        &root.join("libs/utils/package.json"),
+        json!({"name": "@acme/utils", "scripts": {"build": "tsc"}}),
+    );
+    source("libs/utils/src/index.ts", "export const u = 1;\n");
+    write_json(
+        &root.join("tools/scripts/package.json"),
+        json!({"name": "scripts"}),
+    );
+    for (name, version) in [("express", "1.0.0"), ("jest-tool", "1.0.0")] {
+        write_json(
+            &root.join("node_modules").join(name).join("package.json"),
+            json!({"name": name, "version": version}),
+        );
+        source(
+            &format!("node_modules/{name}/index.js"),
+            "module.exports = 1;\n",
+        );
+    }
+    fs::write(root.join(".gitignore"), "node_modules\nruns.log\n").unwrap();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["config", "user.name", "test"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    Some(dir)
+}
+
+fn graph_names(report: &Value) -> Vec<String> {
+    report["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn nx_graph_reads_projects_imports_and_implicit_dependencies() {
+    let Some(dir) = nx_monorepo() else { return };
+    // From inside a project, like any monorepo command.
+    let output = fnpm(&dir.path().join("apps/api"))
+        .args(["graph", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(report["source"], "nx-json");
+    assert_eq!(report["package_manager"], "npm");
+    assert_eq!(graph_names(&report), vec!["api", "api-e2e", "utils"]);
+    let api = &report["packages"][0];
+    assert_eq!(api["path"], "apps/api");
+    assert_eq!(api["dependencies"], json!(["utils"]));
+    assert_eq!(api["external_dependencies"], json!(["express"]));
+    assert_eq!(api["scripts"]["build"], "nx run api:build");
+    assert_eq!(report["packages"][1]["dependencies"], json!(["api"]));
+    assert_eq!(
+        report["packages"][2]["scripts"]["build"],
+        "nx run utils:build"
+    );
+    assert_eq!(report["order"], json!(["utils", "api", "api-e2e"]));
+    // A package.json without a project.json is not an Nx project.
+    assert_eq!(report["unlisted"], json!(["tools/scripts"]));
+}
+
+#[test]
+fn nx_affected_follows_imports() {
+    let Some(dir) = nx_monorepo() else { return };
+    let root = dir.path();
+    fs::write(
+        root.join("libs/utils/src/index.ts"),
+        "export const u = 2;\n",
+    )
+    .unwrap();
+    let output = fnpm(root)
+        .env_remove("GITHUB_BASE_REF")
+        .args(["graph", "--affected", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        graph_names(&stdout_json(&output)),
+        vec!["api", "api-e2e", "utils"]
+    );
+
+    git(root, &["checkout", "-q", "--", "."]);
+    fs::write(root.join("apps/api-e2e/src/api.spec.ts"), "// changed\n").unwrap();
+    let output = fnpm(root)
+        .env_remove("GITHUB_BASE_REF")
+        .args(["graph", "--affected", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(graph_names(&stdout_json(&output)), vec!["api-e2e"]);
+}
+
+#[test]
+fn nx_scan_audits_what_each_project_imports() {
+    let Some(dir) = nx_monorepo() else { return };
+    let output = fnpm(dir.path())
+        .args(["scan", "--filter", "api", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    let api = member(&report, "api");
+    assert_eq!(api["dependencies"], 1);
+    assert_eq!(api["scanned"], 1);
+
+    // jest-tool is only a root devDependency: tooling, left out with --prod-only.
+    let output = fnpm(dir.path())
+        .args(["scan", "--filter", "api-e2e", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(member(&stdout_json(&output), "api-e2e")["dependencies"], 1);
+    let output = fnpm(dir.path())
+        .args(["scan", "--filter", "api-e2e", "--prod-only", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(member(&stdout_json(&output), "api-e2e")["dependencies"], 0);
+}
+
+#[test]
+fn nx_add_with_filter_and_new_point_to_the_root_and_nx() {
+    let Some(dir) = nx_monorepo() else { return };
+    fnpm(dir.path())
+        .args(["add", "left-pad", "--filter", "api"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "declares its dependencies in the root package.json",
+        ));
+    fnpm(dir.path())
+        .args(["new", "libs/feature"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "nx g @nx/js:library libs/feature",
+        ));
+    assert!(!dir.path().join("libs/feature").exists());
+}
+
+#[test]
+fn nx_run_without_nx_installed() {
+    let Some(dir) = nx_monorepo() else { return };
+    // A dry run still plans what project.json and package.json declare.
+    let output = fnpm(dir.path())
+        .args(["run", "-r", "build", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(planned(&report), vec!["utils", "api"]);
+    assert_eq!(report["runner"], "nx");
+    assert!(report["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("not installed"));
+    // Running needs the workspace's Nx.
+    fnpm(dir.path())
+        .args(["run", "-r", "build"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("run fnpm install first"));
+}
+
+/// Runs each task with the workspace's own Nx, in fnpm's order, and takes
+/// the targets Nx infers from `nx graph`.
+#[cfg(unix)]
+#[test]
+fn nx_run_delegates_each_task_to_nx() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(dir) = nx_monorepo() else { return };
+    let root = dir.path();
+    let nx = root.join("node_modules/.bin/nx");
+    fs::create_dir_all(nx.parent().unwrap()).unwrap();
+    fs::write(
+        &nx,
+        r#"#!/bin/sh
+case "$1" in
+  graph)
+    file="${2#--file=}"
+    printf '%s' '{"graph":{"nodes":{"api":{"data":{"targets":{"build":{},"lint":{}}}},"api-e2e":{"data":{"targets":{"lint":{}}}},"utils":{"data":{"targets":{"build":{},"lint":{}}}}},"dependencies":{}}}' > "$file"
+    ;;
+  run)
+    echo "$* in ${PWD##*/}" >> "$FAKE_NX_LOG"
+    echo "ran $2"
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&nx, fs::Permissions::from_mode(0o755)).unwrap();
+    let log = root.join("runs.log");
+
+    let output = fnpm(root)
+        .env("FAKE_NX_LOG", &log)
+        .args(["run", "-r", "lint", "--concurrency", "1", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout_json(&output);
+    assert_eq!(planned(&report), vec!["utils", "api", "api-e2e"]);
+    assert_eq!(report["tasks"][0]["command"], "nx run utils:lint");
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "run utils:lint --excludeTaskDependencies --outputStyle=static in utils\n\
+         run api:lint --excludeTaskDependencies --outputStyle=static in api\n\
+         run api-e2e:lint --excludeTaskDependencies --outputStyle=static in api-e2e\n"
+    );
+
+    // Listing shows the inferred targets too.
+    let output = fnpm(root).args(["run", "-r", "--json"]).output().unwrap();
+    let report = stdout_json(&output);
+    assert_eq!(report["scripts"]["api"], json!(["build", "lint"]));
+}

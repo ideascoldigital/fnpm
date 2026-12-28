@@ -220,7 +220,7 @@ In Claude Code, the `fnpm` plugin bundles the MCP server, a skill for the audit 
 
 ## 🗂️ Monorepos
 
-fnpm runs scripts across a monorepo in dependency order, reading only what the repo already declares (`pnpm-workspace.yaml`, `workspaces` in `package.json`, `workspace` in `deno.json`). Nothing to install in the repo, no config, no generated code: upgrading is replacing the binary.
+fnpm runs scripts across a monorepo in dependency order, reading only what the repo already declares (`pnpm-workspace.yaml`, `workspaces` in `package.json`, `workspace` in `deno.json`, or the `project.json` files of an Nx integrated workspace, whose targets it runs with the repo's own Nx). Nothing to install in the repo, no config, no generated code: upgrading is replacing the binary.
 
 ```bash
 fnpm graph                       # packages, workspace dependencies, build order

@@ -37,6 +37,7 @@ members, so the commands work from inside any package:
 | `pnpm-workspace.yaml` | `packages` | pnpm |
 | `package.json` | `workspaces` (array, or yarn's `{ "packages": [...] }`) | npm, yarn, bun |
 | `deno.json` | `workspace` (array, or `{ "members": [...] }`) | deno |
+| `nx.json` (none of the above) | every directory with a `project.json` | the root lockfile's (Nx runs the tasks) |
 
 Patterns support `*`, `**`, `?`, `{a,b}` and `!` exclusions. Wildcards never
 enter `node_modules` or hidden directories. A matched directory is a member
@@ -48,6 +49,47 @@ workspace package named in A's `dependencies`, `devDependencies`,
 `peerDependencies` or `optionalDependencies`, whatever the specifier
 (`workspace:*`, a range, `*`), except `npm:` aliases, which install from the
 registry.
+
+### Nx integrated workspaces
+
+An Nx "integrated" repository has one root `package.json` without
+`workspaces`, a root `nx.json`, and a `project.json` per project. fnpm reads it
+the way Nx builds its project graph, without running Nx:
+
+- **Projects**: every directory with a `project.json` that git tracks (or
+  would: ignored files and `node_modules` never count). The name is the
+  `project.json` `name`, else the `package.json` `name`, else the path.
+- **Edges**: from the project's source files (`.ts`, `.tsx`, `.js`, `.mjs`,
+  ... parsed with oxc: static and dynamic `import`, re-exports, `require`,
+  `import x = require()`): a `compilerOptions.paths` alias of the root
+  `tsconfig.base.json` (else `tsconfig.json`; exact keys first, then the
+  wildcard with the longest prefix), a relative path into another project,
+  or another project's `package.json` name. Also a workspace package named
+  in the project's `package.json`, and `implicitDependencies` (`"*"`, globs,
+  and `"!name"` to drop an edge).
+- **External dependencies**: the third-party packages a project imports that
+  the root (or its own) `package.json` declares, in `external_dependencies`.
+  `fnpm scan --filter` / `--affected` audits those for the project.
+- **Tasks**: the `project.json` targets and `package.json` scripts, plus, for
+  `fnpm run`, the targets Nx plugins infer (`@nx/jest/plugin` → `test`, ...),
+  which fnpm asks the workspace's own Nx for (`nx graph --file` to a temporary
+  file outside the repository). Each task runs
+  `nx run <project>:<target> --excludeTaskDependencies --outputStyle=static`:
+  fnpm orders the tasks (graph, `targetDefaults` / `dependsOn`), so Nx runs
+  only the one task, and prints its whole log for fnpm to relay and cache.
+  Nx must be installed (`node_modules/.bin/nx`); a dry run or a listing
+  without it uses the statically known targets, with a warning.
+
+```bash
+fnpm graph                          # projects, import edges, order
+fnpm run -r build --affected        # nx run <p>:build for each affected project
+fnpm scan --affected                # audit what the affected projects import
+```
+
+Dependencies stay in the root `package.json`: `fnpm add` / `remove` work as in
+a single project from any directory, `--filter` is refused, and `fnpm new`
+points to an Nx generator (`npx nx g @nx/js:library libs/<name>`), since a
+project is the `project.json` Nx writes.
 
 The package manager that runs the scripts is, in order: `package_manager` in
 the root `.fnpm/config.json`, the root `package.json` `packageManager` field,
@@ -163,7 +205,7 @@ with a commit instead and ignores the working tree. Renames count for both the
 old and the new path. A file belongs to the deepest package whose directory
 contains it; files outside every package do not change any package, except
 the root files every package builds with, which change **every** package:
-the root `package.json`, `pnpm-workspace.yaml`, `yarn.lock`, `bun.lock(b)`,
+the root `package.json`, `pnpm-workspace.yaml`, `nx.json`, `yarn.lock`, `bun.lock(b)`,
 `.npmrc`, `.yarnrc.yml`, `.pnpmfile.cjs`, `.nvmrc`, `.node-version`,
 `.tool-versions`, `bunfig.toml`, `deno.json(c)`, `deno.lock` and
 `tsconfig*.json`. This errs on the side of running more: a missed package is
@@ -506,9 +548,12 @@ Not in the workspace: this directory has a package.json but no pattern in pnpm-w
 ```
 
 `order` is empty when the graph has a cycle (named in `warnings`). `source` is
-`pnpm-workspace`, `package-json` or `deno-json`. Without `--filter` or
+`pnpm-workspace`, `package-json`, `deno-json` or `nx-json`. Without `--filter` or
 `--affected`, `unlisted` lists directories with a `package.json` that no
-workspace pattern includes (omitted when there are none).
+workspace pattern includes (in an Nx workspace: that has no `project.json`;
+omitted when there are none). In an Nx workspace each package also has
+`external_dependencies` (the third-party packages it imports) and its
+scripts are `nx run <project>:<target>`.
 
 `fnpm run build -r --json` (scripts' output goes to stderr, prefixed):
 
@@ -535,6 +580,9 @@ workspace pattern includes (omitted when there are none).
   "warnings": []
 }
 ```
+
+In an Nx workspace the report adds `"runner": "nx"` (`package_manager` stays
+the one that installs).
 
 Each task has its `script`; `depends_on` names packages, or `package:script`
 when the plan runs more than one script, and then the report adds
@@ -589,7 +637,9 @@ These keep monorepo support upgradable; new features follow them too:
   the changes a command was asked for (`fnpm add`, `fnpm remove`, `fnpm new`),
   in the format the package manager would write them.
 - **Scripts stay the source of truth.** fnpm runs `<pm> run <script>`; there
-  are no executors or plugins, so the repository never depends on fnpm.
+  are no executors or plugins, so the repository never depends on fnpm. In an
+  Nx workspace the targets are Nx's, so Nx runs them (`nx run`), one task at
+  a time in fnpm's order.
   Other tools' files (`turbo.json`, `nx.json`) are read for what they say
   about order, never required and never written.
 - **Same answer as the package manager.** Selectors follow pnpm's syntax and
@@ -604,6 +654,7 @@ These keep monorepo support upgradable; new features follow them too:
 5. ~~Task dependencies across scripts (`--with-deps`, `turbo.json` / `nx.json` `dependsOn`)~~
 6. ~~Supply-chain audit per workspace package (`fnpm scan -r` / `--filter` / `--affected`)~~
 7. ~~Changing the workspace (`fnpm add/remove --filter`, `fnpm new`, unlisted directories)~~
+8. ~~Nx integrated workspaces (`project.json` projects, import edges, `nx run` delegation)~~
 
 ## Known limits
 
@@ -626,6 +677,14 @@ These keep monorepo support upgradable; new features follow them too:
   each package declares.
 - An edge is created by name; a range the workspace version does not satisfy
   (which the package manager would install from the registry) still counts.
+- Nx integrated workspaces: edges come from what the source imports
+  statically (a computed `require(name)` is not followed), and only
+  `tsconfig.base.json` / `tsconfig.json` `paths` at the root are read (not
+  `extends`, nor per-project `tsconfig`). `.nxignore`, projects that Nx
+  infers from a `package.json` alone, and targets inferred by plugins
+  (outside `fnpm run`) are not seen. A change to the root lockfile affects
+  every project (it is not narrowed to the projects that import what
+  changed).
 - `fnpm new` does not edit `pnpm-workspace.yaml` or `workspaces`: when no
   pattern covers the directory, it says which one to add and stops.
 - Scaffolders run unattended in JSON / `--yes` mode (stdin closed): pass the

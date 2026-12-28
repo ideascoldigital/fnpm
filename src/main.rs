@@ -22,6 +22,7 @@ pub mod exec_intercept;
 pub mod hooks;
 pub mod lockfile_diff;
 pub mod mcp;
+pub mod nx_workspace;
 pub mod output;
 pub mod package_manager;
 pub mod package_managers;
@@ -1638,7 +1639,7 @@ fn workspace_scope(filter: &[String], workspace_root: bool) -> Result<Option<Wor
         Ok(Some(ws)) => ws,
         Ok(None) if explicit => {
             return Err(anyhow!(
-                "--filter and --workspace-root need a monorepo: no workspaces in package.json, pnpm-workspace.yaml or deno.json"
+                "--filter and --workspace-root need a monorepo: no workspaces in package.json, pnpm-workspace.yaml or deno.json, and no nx.json"
             ))
         }
         Ok(None) => return Ok(None),
@@ -1649,6 +1650,16 @@ fn workspace_scope(filter: &[String], workspace_root: bool) -> Result<Option<Wor
     };
     if workspace_root {
         return Ok(Some(WorkspaceScope::Root(ws)));
+    }
+    // An Nx integrated workspace declares every dependency in the root
+    // package.json: a plain add/remove keeps working from any directory.
+    if ws.is_nx() {
+        if !filter.is_empty() {
+            return Err(anyhow!(
+                "--filter: this Nx workspace declares its dependencies in the root package.json, not per project; run without --filter (or with -w)"
+            ));
+        }
+        return Ok(None);
     }
     Ok(workspace_deps::targets(&ws, filter, &cwd)?.map(|t| WorkspaceScope::Members(ws, t)))
 }
@@ -2604,6 +2615,12 @@ fn execute_new(args: NewArgs) -> Result<()> {
     let ws = Workspace::find(&cwd)?.ok_or_else(|| {
         anyhow!("fnpm new adds a package to a monorepo: no workspaces in package.json, pnpm-workspace.yaml or deno.json")
     })?;
+    if ws.is_nx() {
+        return Err(anyhow!(
+            "this is an Nx workspace: its projects are created with an Nx generator, e.g. `npx nx g @nx/js:library {}`; fnpm sees the new project.json right away",
+            args.dir
+        ));
+    }
     let rel = workspace_deps::relative_dir(&ws, &cwd, &args.dir)?;
     let name = args
         .name

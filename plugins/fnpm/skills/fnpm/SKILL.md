@@ -41,6 +41,8 @@ manager directly to install, add or update packages: no `npm install`,
    fnpm scan -r --json                     # monorepo: every workspace package (--filter / --affected)
    fnpm add zod --filter web --json --yes  # monorepo: into one workspace package (or run it inside the member)
    fnpm new apps/admin --from vite --json --yes -- --template react-ts  # monorepo: new package
+   # Nx integrated workspace (nx.json + project.json, no `workspaces`): graph/run/scan work per project,
+   # tasks run with the repo's Nx; dependencies go to the root (`fnpm add` without --filter), new projects via `nx g`
    fnpm remove zod                         # uninstall
    ```
 
