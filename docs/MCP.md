@@ -39,13 +39,14 @@ every tool also accepts a `cwd` argument to target another project.
 | Tool | Arguments | Does |
 |------|-----------|------|
 | `audit_package` | `packages` (required), `max_risk`, `cwd` | Audit without installing (`fnpm add --dry-run`) |
-| `add_package` | `packages` (required), `dev`, `max_risk`, `cwd` | Audit, then install |
+| `add_package` | `packages` (required), `dev`, `max_risk`, `filter`, `workspace_root`, `cwd` | Audit, then install; in a monorepo, into the selected workspace packages (workspace packages are linked, never fetched; adds `targets`) |
 | `install` | `cwd` | Install package.json/lockfile through the supply-chain gate |
 | `scan_installed` | `prod_only`, `depth` (0-5), `max_risk`, `recursive`, `filter`, `affected`, `base`, `head`, `cwd` | Audit what is in `node_modules`; in a monorepo, what each selected workspace package depends on (adds `workspace`) |
 | `allow_package` | `package` as `name@exact-version` (required), `reason` (required), `cwd` | Record a reviewed exception |
 | `list_allowed` | `cwd` | List reviewed exceptions |
 | `adapt_package` | `package` (required), `cwd` | Generate a port + adapter from the project's usage of a package (`fnpm adapt`); never overwrites |
-| `workspace_graph` | `filter`, `affected`, `base`, `head`, `cwd` | Monorepo packages, internal dependencies and build order (`fnpm graph`) |
+| `create_package` | `dir` (required), `from`, `name`, `with`, `scaffolder_args`, `no_install`, `dry_run`, `cwd` | Monorepo: create a workspace package, empty or from an audited `create-*` scaffolder (`fnpm new`) |
+| `workspace_graph` | `filter`, `affected`, `base`, `head`, `cwd` | Monorepo packages, internal dependencies and build order (`fnpm graph`; adds `unlisted`) |
 | `run_script` | `script` (required), `filter`, `affected`, `base`, `head`, `dry_run`, `cache`, `with_deps` (scripts), `only`, `concurrency` (1-256), `parallel`, `keep_going`, `cwd` | Run a package.json script over the workspace packages, dependencies first (`fnpm run -r`) |
 | `package_age` | `package` (required), `spec` (default `latest`), `cwd` | Publish age of a version vs `minimum_release_age` |
 

@@ -19,13 +19,14 @@ manager directly to install, add or update packages: no `npm install`,
    | Tool | Use |
    |------|-----|
    | `audit_package` | audit `packages` without installing |
-   | `add_package` | audit, then install (`dev: true` for devDependencies) |
+   | `add_package` | audit, then install (`dev: true` for devDependencies; monorepo: `filter: ["web"]` for one package, `workspace_root: true` for the root) |
    | `install` | install package.json / lockfile through the supply-chain gate |
    | `scan_installed` | audit what is already in node_modules (`recursive: true` in a monorepo) |
    | `package_age` | publish age of a version vs `minimum_release_age` |
    | `list_allowed` | reviewed exceptions |
    | `allow_package` | record a reviewed exception (only with the user's OK, see below) |
    | `adapt_package` | generate a port + adapter for a dependency (see the `fnpm-adapt` skill) |
+   | `create_package` | monorepo: new workspace package (`dir`, `from: "vite"` for an audited create-* scaffolder, `with` to link packages; `dry_run` first) |
    | `workspace_graph` | monorepo packages, dependencies, build order (`affected` for what changed) |
    | `run_script` | run a package.json script over the workspace, dependencies first (`dry_run` first; `cache`; `with_deps: ["build"]` to build dependencies first) |
 
@@ -38,6 +39,8 @@ manager directly to install, add or update packages: no `npm install`,
    fnpm install --json --yes               # install from package.json/lockfile
    fnpm scan --json                        # audit node_modules (--prod-only, --depth 0-5)
    fnpm scan -r --json                     # monorepo: every workspace package (--filter / --affected)
+   fnpm add zod --filter web --json --yes  # monorepo: into one workspace package (or run it inside the member)
+   fnpm new apps/admin --from vite --json --yes -- --template react-ts  # monorepo: new package
    fnpm remove zod                         # uninstall
    ```
 

@@ -6,7 +6,7 @@ It bundles four things:
 
 | Part | What it does |
 |------|--------------|
-| MCP server | Runs `fnpm mcp`: the tools `audit_package`, `add_package`, `install`, `scan_installed`, `allow_package`, `list_allowed`, `adapt_package`, `workspace_graph`, `run_script`, `package_age` ([MCP.md](MCP.md)) |
+| MCP server | Runs `fnpm mcp`: the tools `audit_package`, `add_package`, `install`, `scan_installed`, `allow_package`, `list_allowed`, `adapt_package`, `create_package`, `workspace_graph`, `run_script`, `package_age` ([MCP.md](MCP.md)) |
 | Skill `fnpm` | Teaches the loop: audit, read the `fnpm/v1` report, stop and show the findings on a block, install |
 | Skill `fnpm-adapt` | Wraps a dependency in an anti-corruption layer: `adapt_package` generates the port + adapter, then Claude reviews and reshapes them toward your domain (no Ollama needed) |
 | `PreToolUse` hook | Denies direct installs in Bash and names the fnpm command to run instead; asks you before a security exception is recorded |
@@ -45,7 +45,7 @@ pending tool call as JSON on stdin and prints a decision, or nothing.
 
 | Command | Suggested instead |
 |---------|-------------------|
-| `npm install/i/add <pkg>` (and npm's aliases such as `isntall`), `pnpm add`, `pnpm install <pkg>`, `yarn add`, `yarn global add`, `bun add/a`, `bun install <pkg>`, `deno add`, `deno install <pkg>` | `fnpm add <pkg> [-D] [-g] --json --yes` |
+| `npm install/i/add <pkg>` (and npm's aliases such as `isntall`), `pnpm add`, `pnpm install <pkg>`, `yarn add`, `yarn global add`, `bun add/a`, `bun install <pkg>`, `deno add`, `deno install <pkg>` | `fnpm add <pkg> [-D] [-g] --json --yes`, keeping the workspace package: `pnpm --filter web add x`, `npm i x -w web`, `yarn workspace web add x` → `fnpm add x --filter web --json --yes`; `pnpm add -w x` → `fnpm add x -w --json --yes` |
 | `npm install`, `pnpm install`, `yarn`, `yarn install`, `bun install`, `deno install` with no package | `fnpm install --json --yes`, then `fnpm scan --json` |
 | `npm ci`/`cit`/`clean-install`, `--frozen-lockfile`, `--immutable`, `bun ci` | same; **allowed when `CI` is set**, so pipelines keep `npm ci` |
 | `npm update/up/upgrade`, `pnpm update/up`, `yarn upgrade/up`, `bun update` | `fnpm add <pkg>@latest --json --yes` for named packages, otherwise `fnpm update --yes` + `fnpm scan --json` |

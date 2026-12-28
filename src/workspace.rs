@@ -73,6 +73,8 @@ pub struct Workspace {
     pub source: WorkspaceSource,
     /// Sorted by name.
     pub packages: Vec<WorkspacePackage>,
+    /// The member patterns the workspace file declares, as written.
+    pub patterns: Vec<String>,
     index: HashMap<String, usize>,
     /// What `[ref]` selectors compare with: a commit, or `None` for the
     /// working tree.
@@ -144,6 +146,7 @@ impl Workspace {
             root: root.to_path_buf(),
             source,
             packages,
+            patterns: patterns.to_vec(),
             index,
             head: None,
             changes: RefCell::new(BTreeMap::new()),
@@ -176,6 +179,98 @@ impl Workspace {
 
     pub fn get(&self, name: &str) -> Option<&WorkspacePackage> {
         self.index.get(name).map(|&i| &self.packages[i])
+    }
+
+    /// Would a package in `rel` (relative to the root, `/`-separated) be a
+    /// member? The same rules as discovery: a pattern includes it, no `!`
+    /// pattern excludes it, and wildcards never match hidden directories or
+    /// `node_modules`.
+    pub fn covers(&self, rel: &str) -> bool {
+        let path = path_segments(rel);
+        if path.is_empty()
+            || path
+                .iter()
+                .any(|seg| seg == ".." || SKIPPED_DIRS.contains(&seg.as_str()))
+        {
+            return false;
+        }
+        let mut included = false;
+        for pattern in self.patterns.iter().flat_map(|p| expand_braces(p)) {
+            if let Some(negated) = pattern.strip_prefix('!') {
+                if match_path(&segments(negated), &path) {
+                    return false;
+                }
+            } else if match_literal_or_visible(&segments(&pattern), &path) {
+                included = true;
+            }
+        }
+        included
+    }
+
+    /// The member whose directory contains `dir` (the deepest one), other
+    /// than a member at the root.
+    pub fn member_containing(&self, dir: &Path) -> Option<&WorkspacePackage> {
+        let dir = fs::canonicalize(dir).ok()?;
+        let root = fs::canonicalize(&self.root).ok()?;
+        self.packages
+            .iter()
+            .filter(|p| p.path != ".")
+            .filter(|p| dir.starts_with(root.join(&p.path)))
+            .max_by_key(|p| p.path.len())
+    }
+
+    /// Directories with a manifest (`package.json`, or `deno.json` in a deno
+    /// workspace) that no member pattern includes: usually a package someone
+    /// added without updating the workspace file. Found with git, so ignored
+    /// files and `node_modules` never count; directories inside a member
+    /// (fixtures, templates) are left out. Empty outside a git repository.
+    pub fn unlisted(&self) -> Vec<String> {
+        let mut args = vec![
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ":(glob)**/package.json",
+        ];
+        if self.source == WorkspaceSource::DenoJson {
+            args.push(":(glob)**/deno.json");
+        }
+        let Ok(output) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(&args)
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        let members: Vec<&str> = self.packages.iter().map(|p| p.path.as_str()).collect();
+        let mut dirs = BTreeSet::new();
+        for file in String::from_utf8_lossy(&output.stdout).split('\0') {
+            let Some((dir, _)) = file.rsplit_once('/') else {
+                continue; // the root's own manifest
+            };
+            let segs = path_segments(dir);
+            if segs
+                .iter()
+                .any(|s| s.starts_with('.') || SKIPPED_DIRS.contains(&s.as_str()))
+            {
+                continue;
+            }
+            // A member at the root would contain everything, so it does not count.
+            let inside_member = members
+                .iter()
+                .filter(|m| **m != ".")
+                .any(|m| dir == *m || dir.starts_with(&format!("{m}/")));
+            if !inside_member && self.root.join(dir).is_dir() {
+                dirs.insert(segs.join("/"));
+            }
+        }
+        dirs.into_iter().collect()
     }
 
     /// Other packages inside `name`'s directory, as paths relative to it
@@ -699,6 +794,25 @@ fn child_dirs(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// [`match_path`], except that a wildcard segment never matches a hidden
+/// directory (discovery does not enter them).
+fn match_literal_or_visible(pattern: &[String], path: &[String]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((first, rest)) if first == "**" => (0..=path.len()).any(|skip| {
+            path[..skip].iter().all(|s| !s.starts_with('.'))
+                && match_literal_or_visible(rest, &path[skip..])
+        }),
+        Some((first, rest)) => match path.split_first() {
+            Some((head, tail)) => {
+                let visible = !has_wildcard(first) || !head.starts_with('.');
+                visible && glob_segment(first, head) && match_literal_or_visible(rest, tail)
+            }
+            None => false,
+        },
+    }
 }
 
 /// Does a segment pattern list (with `**`) match a path?

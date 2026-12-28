@@ -606,6 +606,10 @@ struct GraphReport<'a> {
     packages: Vec<GraphPackage<'a>>,
     /// Dependencies first; empty when the graph has a cycle (see `warnings`).
     order: Vec<String>,
+    /// Directories with a package.json that no workspace pattern includes
+    /// (only without `--filter` / `--affected`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unlisted: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     changes: Vec<Changes>,
     warnings: Vec<String>,
@@ -631,6 +635,11 @@ pub fn graph(filter: Vec<String>, changes: ChangeArgs) -> Result<()> {
             dependents: ws.dependents(&p.name),
         })
         .collect();
+    let unlisted = if filter.is_empty() && !changes.affected {
+        ws.unlisted()
+    } else {
+        Vec::new()
+    };
 
     if output::is_json() {
         print_json(&GraphReport {
@@ -642,6 +651,7 @@ pub fn graph(filter: Vec<String>, changes: ChangeArgs) -> Result<()> {
             package_manager: manager,
             packages,
             order,
+            unlisted,
             changes: ws.recorded_changes(),
             warnings: output::take_warnings(),
         });
@@ -683,6 +693,17 @@ pub fn graph(filter: Vec<String>, changes: ChangeArgs) -> Result<()> {
     if !order.is_empty() {
         say!();
         say!("{} {}", "Order:".green().bold(), order.join(" → "));
+    }
+    if !unlisted.is_empty() {
+        say!();
+        say!(
+            "{} {} has a package.json but no pattern in {} includes it ({}), so it is not a workspace package: {}",
+            "Not in the workspace:".yellow().bold(),
+            if unlisted.len() == 1 { "this directory" } else { "each of these directories" },
+            ws.source.file_name(),
+            ws.patterns.join(", "),
+            unlisted.join(", ")
+        );
     }
     Ok(())
 }
