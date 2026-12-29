@@ -15,10 +15,10 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact_name: fnpm-linux-amd64
-          - os: macos-15
+          - os: macos-latest
             target: x86_64-apple-darwin
             artifact_name: fnpm-macos-amd64
-          - os: macos-15
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact_name: fnpm-macos-arm64
           - os: windows-latest
@@ -75,6 +75,14 @@ jobs:
           echo "## Changes" > CHANGELOG.md
           git log --pretty=format:"- %s" $(git describe --tags --abbrev=0 HEAD^)..HEAD >> CHANGELOG.md
 
+      # fnpm <= 0.5.0 updates itself with a shell script that takes the tag
+      # as the last quoted string of the (one-line) release JSON. With a body
+      # that is exactly the tag and no @mentions (no `mentions_count`), that
+      # string is the tag, so those versions can still self-update. The
+      # changelog is attached as CHANGELOG.md instead.
+      - name: Release body
+        run: printf '%s' "${{ github.ref_name }}" > RELEASE_BODY.md
+
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
@@ -85,7 +93,8 @@ jobs:
             fnpm-macos-amd64/fnpm-macos-amd64
             fnpm-macos-arm64/fnpm-macos-arm64
             fnpm-windows-amd64.exe/fnpm-windows-amd64.exe
-          body_path: CHANGELOG.md
+            CHANGELOG.md
+          body_path: RELEASE_BODY.md
           draft: false
           prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
-          generate_release_notes: true
+          generate_release_notes: false
